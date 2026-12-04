@@ -49,7 +49,7 @@ fi
 
 PATTERN=${1:-t0}
 STATUS=0
-for suite in t01_basic t02_content t03_plugins t04_ddl; do
+for suite in t01_basic t02_content t03_plugins t04_ddl t05_edge; do
     if [[ "$suite" != *"$PATTERN"* ]]; then continue; fi
     echo "==> $suite"
     OUT=$(wp eval-file "/var/www/html/wp-content/htmldb-tests/$suite.php" 2>&1) || true

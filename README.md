@@ -105,7 +105,7 @@ All pages share a retro terminal stylesheet (`_style.css`): green text on a blac
 | SQL operation | HTML storage action |
 |---|---|
 | `INSERT` | Append `<tr>` to `wal.html` with op=`insert` |
-| `UPDATE` | Append `<tr>` to `wal.html` with op=`update` (changed columns only) |
+| `UPDATE` | Append `<tr>` to `wal.html` with op=`update` (full merged row; no-PK tables key rows by content hash, so partial rows would orphan their identity) |
 | `DELETE` | Append `<tr>` to `wal.html` with op=`delete` (tombstone) |
 | `SELECT` | Parse matching chunk files + replay WAL on top |
 | `CREATE TABLE` | Create table directory + `_meta.json` + `_schema.json` |
@@ -129,9 +129,11 @@ Supported SQL surface (the subset WordPress core and popular plugins emit):
 ## Security
 
 - **Storage is web-denied by default.** A deny-all `.htaccess` (plus a placeholder `index.html`) is written into every storage directory. The browsable viewer is opt-in via `HTMLDB_BROWSE`.
-- **Secret columns are encrypted at rest.** `user_pass` is stored as `enc:v1:base64(iv|tag|ciphertext)` (AES-256-GCM) inside the HTML files and transparently decrypted on read, so even in browse mode no password hash is ever exposed. The key comes from `HTMLDB_SECRET_KEY` or an auto-generated `.secret` file (chmod 0600, web-denied).
-- All values are HTML-escaped on write and decoded on read; SQL string literals are parsed with `prepare()`-safe placeholder handling.
-- Apache-only protection: on nginx, deny the storage directory via a `location` block.
+- **Secret columns are encrypted at rest.** `user_pass` is stored as `enc:v1:base64(iv|tag|ciphertext)` (AES-256-GCM) inside the HTML files and transparently decrypted on read, so even in browse mode no password hash is ever exposed. The key comes from `HTMLDB_SECRET_KEY` or an auto-generated `.secret` file (chmod 0600, web-denied). **Back the key up separately from the data**: losing it makes every stored `user_pass` undecryptable, and changing `HTMLDB_SECRET_KEY` on an existing install has the same effect. Key read/write failures and decryption errors are reported to the PHP error log.
+- All values are HTML-escaped on write and decoded on read; SQL string literals are parsed with `prepare()`-safe placeholder handling. Keyword-boundary searches run on a literal-masked copy of the statement, so values containing words like `LIMIT` or `UNION` cannot truncate or reroute a query.
+- Failed parses of DML are logged with secret-looking values (password hashes, `enc:` blobs) redacted.
+- Apache-only protection: on nginx, deny the storage directory via a `location` block. Data files inherit the process umask; on shared hosts prefer a umask of 0077 or equivalent hardening.
+- **Fail-loud mutations.** An `UPDATE`/`DELETE` whose `WHERE` the engine cannot represent is rejected with `false` + an error, never applied to a guessed subset of rows.
 
 ---
 
@@ -158,12 +160,30 @@ Supported SQL surface (the subset WordPress core and popular plugins emit):
 
 ## Tests
 
-A Docker bench with a real WordPress (plus ACF and Elementor) runs the full
-suite against the engine:
+Two layers:
+
+**Unit tests** - no WordPress, no Docker, no network. They load `db.php`
+as a library against a minimal `wpdb` stub and an isolated temp storage:
 
 ```bash
-./tests/run.sh        # all suites (113 checks)
-./tests/run.sh t02    # one suite
+php tests/unit/run.php        # all suites (~200 checks, seconds)
+php tests/unit/run.php u02    # suites matching "u02"
+```
+
+| Suite | Covers |
+|---|---|
+| `u01_tokenizer` | INSERT state machine: multi-row, nesting, escapes, ON DUPLICATE, IGNORE |
+| `u02_parser` | literal masking, prefix stripping, AND/BETWEEN splitter, IN lists, LIKE compile |
+| `u03_storage` | WAL/chunks/compaction, tombstones, sequences, encryption, column migration |
+| `u04_wpdb` | end-to-end SQL surface through `query()`, incl. fail-loud negatives |
+| `u05_regressions` | one named check per fixed audit finding |
+
+**Integration bench** - a real WordPress (plus ACF and Elementor) in
+Docker runs the full suite against the engine:
+
+```bash
+./tests/run.sh          # all suites
+./tests/run.sh t02      # one suite
 ```
 
 | Suite | Covers |
@@ -172,10 +192,11 @@ suite against the engine:
 | `t02_content` | posts, taxonomies, menus, templates, UTF-8/emoji round-trip |
 | `t03_plugins` | ACF fields, Elementor data, REST API |
 | `t04_ddl` | CREATE/ALTER/DROP, DESCRIBE, SHOW TABLES, schema persistence, UNIQUE keys |
+| `t05_edge` | regression guards for audited bugs: LIKE/OR mutations, keyword literals, SHOW TABLES LIKE, TRUNCATE semantics, CHANGE/DROP COLUMN data migration |
 
 `bench_perf.php` / `bench_scale.php` measure insert throughput, PK-read
-latency and scan cost. The bench mounts `db.php` live, so engine edits are
-picked up without rebuilding the image.
+latency and scan cost. The bench mounts `db.php` live, so engine edits
+are picked up without rebuilding the image.
 
 ---
 

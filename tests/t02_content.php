@@ -21,7 +21,12 @@ foreach ([['T02 Parent', 'category'], ['T02 Child', 'category'], ['T02 Cat', 'ca
     $t = get_term_by('name', $tn, $tax);
     if ($t) wp_delete_term($t->term_id, $tax);
 }
-$wpdb->query("DELETE FROM {$wpdb->posts} WHERE post_title IN ('t02 rev parent','T02 Template Page','t02 attach') OR post_title LIKE 'Emoji%'");
+// NOTE: this used to be a single "IN (...) OR LIKE 'Emoji%'" DELETE. The
+// engine's mutation parser never supported OR in WHERE and silently applied
+// only the IN arm, so Emoji fixtures accumulated across runs. Split into two
+// explicit DELETEs (and the engine now fails loud on unsupported WHERE).
+$wpdb->query("DELETE FROM {$wpdb->posts} WHERE post_title IN ('t02 rev parent','T02 Template Page','t02 attach')");
+$wpdb->query("DELETE FROM {$wpdb->posts} WHERE post_title LIKE 'Emoji%'");
 $wpdb->query("DELETE FROM {$wpdb->posts} WHERE post_type='nav_menu_item'");
 delete_option('sidebars_widgets');
 // remove previous uploads so wp_upload_bits keeps the original filename
