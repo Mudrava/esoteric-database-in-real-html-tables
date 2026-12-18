@@ -13,11 +13,16 @@ function check(string $name, $cond, $detail = ''): void {
 
 // Idempotency: purge test fixtures from previous runs so aggregate/ORDER BY
 // assertions see a deterministic set.
-$wpdb->query("DELETE FROM {$wpdb->posts} WHERE ID BETWEEN 90000 AND 90099");
-$wpdb->query("DELETE FROM {$wpdb->postmeta} WHERE post_id BETWEEN 90000 AND 90099");
+$oldTermPostIds = $wpdb->get_col("SELECT ID FROM {$wpdb->posts} WHERE post_title = 't01 cat post'");
+foreach ($oldTermPostIds as $oldTermPostId) {
+    wp_delete_post((int) $oldTermPostId, true);
+}
+$wpdb->query("DELETE FROM {$wpdb->posts} WHERE ID BETWEEN 990000 AND 990099");
+$wpdb->query("DELETE FROM {$wpdb->postmeta} WHERE post_id BETWEEN 990000 AND 990099");
 delete_option('t01_opt');
 $wpdb->query("DELETE FROM {$wpdb->options} WHERE option_name LIKE '\\_transient\\_t01\\_%'");
 $wpdb->query("DELETE FROM {$wpdb->users} WHERE user_login = 't01user'");
+$wpdb->query("DELETE FROM {$wpdb->comments} WHERE comment_author_email = 'bob@example.com'");
 foreach (['T01 Cat', 'T02 Menu', 'T02 Widget Area'] as $termName) {
     $t = get_term_by('name', $termName, 'category');
     if ($t) wp_delete_term($t->term_id, 'category');
@@ -67,29 +72,31 @@ check('wp_delete_post force', get_post($id) === null);
 $cnt = $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->posts} WHERE ID=%d", $id));
 check('row really gone from storage', (int)$cnt === 0, "count: $cnt");
 
+$termPostId = wp_insert_post(['post_title' => 't01 cat post', 'post_status' => 'publish', 'post_type' => 'post']);
+
 // -- 7. COUNT(*) without GROUP BY (aggregate) ------------------------------------
-$wpdb->query("INSERT INTO {$wpdb->posts} (ID, post_title, post_status, post_type, post_date) VALUES (90001,'agg1','publish','post','2026-01-01 00:00:00')");
-$wpdb->query("INSERT INTO {$wpdb->posts} (ID, post_title, post_status, post_type, post_date) VALUES (90002,'agg2','publish','post','2026-01-02 00:00:00')");
+$wpdb->query("INSERT INTO {$wpdb->posts} (ID, post_title, post_status, post_type, post_date) VALUES (990001,'agg1','publish','post','2026-01-01 00:00:00')");
+$wpdb->query("INSERT INTO {$wpdb->posts} (ID, post_title, post_status, post_type, post_date) VALUES (990002,'agg2','publish','post','2026-01-02 00:00:00')");
 $c = $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_status='publish' AND post_type='post'");
 check('COUNT(*) aggregate', is_numeric($c) && (int)$c >= 2, "got: " . var_export($c, true));
 $m = $wpdb->get_var("SELECT MAX(ID) FROM {$wpdb->posts}");
-check('MAX() aggregate', (int)$m >= 90002, "got: " . var_export($m, true));
+check('MAX() aggregate', (int)$m >= 990002, "got: " . var_export($m, true));
 
 // -- 8. LIKE / IN / NOT IN / comparisons ---------------------------------------
 $found = $wpdb->get_col("SELECT ID FROM {$wpdb->posts} WHERE post_title LIKE 'agg%' AND post_status='publish'");
-check('LIKE prefix match', in_array('90001', array_map('strval', $found)) && in_array('90002', array_map('strval', $found)), implode(',', $found));
-$in = $wpdb->get_col("SELECT ID FROM {$wpdb->posts} WHERE ID IN (90001, 90002)");
+check('LIKE prefix match', in_array('990001', array_map('strval', $found)) && in_array('990002', array_map('strval', $found)), implode(',', $found));
+$in = $wpdb->get_col("SELECT ID FROM {$wpdb->posts} WHERE ID IN (990001, 990002)");
 check('IN list', count($in) === 2, implode(',', $in));
-$gt = $wpdb->get_col("SELECT ID FROM {$wpdb->posts} WHERE ID > 90001 AND post_type='post'");
-check('numeric > comparison', in_array('90002', array_map('strval', $gt)) && !in_array('90001', array_map('strval', $gt)), implode(',', $gt));
+$gt = $wpdb->get_col("SELECT ID FROM {$wpdb->posts} WHERE ID > 990001 AND post_type='post'");
+check('numeric > comparison', in_array('990002', array_map('strval', $gt)) && !in_array('990001', array_map('strval', $gt)), implode(',', $gt));
 
 // -- 9. ORDER BY + LIMIT/OFFSET ---------------------------------------------------
-$ordered = $wpdb->get_col("SELECT ID FROM {$wpdb->posts} WHERE post_type='post' AND post_status='publish' AND ID BETWEEN 90001 AND 90005 ORDER BY ID DESC LIMIT 1");
-check('ORDER BY DESC LIMIT', (int)($ordered[0] ?? 0) === 90002, implode(',', $ordered));
+$ordered = $wpdb->get_col("SELECT ID FROM {$wpdb->posts} WHERE post_type='post' AND post_status='publish' AND ID BETWEEN 990001 AND 990005 ORDER BY ID DESC LIMIT 1");
+check('ORDER BY DESC LIMIT', (int)($ordered[0] ?? 0) === 990002, implode(',', $ordered));
 
 // -- 10. term_relationships (no-PK table) tombstone correctness -------------------
 $cat = wp_insert_term('T01 Cat', 'category');
-$pid = wp_insert_post(['post_title' => 't01 cat post', 'post_status' => 'publish', 'post_type' => 'post']);
+$pid = $termPostId;
 wp_set_post_terms($pid, [$cat['term_id']], 'category');
 $terms = wp_get_post_terms($pid, 'category', ['fields' => 'ids']);
 check('term assigned', in_array((int)$cat['term_id'], array_map('intval', $terms)), implode(',', array_map('strval', $terms)));
@@ -106,7 +113,7 @@ $u = get_userdata($uid);
 check('get_userdata login', $u && $u->user_login === 't01user');
 
 // -- 12. comments -------------------------------------------------------------------
-$cid = wp_new_comment(['comment_post_ID' => $pid, 'comment_author' => 'Bob', 'comment_content' => 'Nice <3 & "post"', 'user_id' => 0, 'comment_author_email' => 'bob@example.com']);
+$cid = wp_new_comment(['comment_post_ID' => $pid, 'comment_author' => 'Bob', 'comment_author_url' => '', 'comment_content' => 'Nice <3 & "post"', 'user_id' => 0, 'comment_author_email' => 'bob@example.com']);
 check('wp_new_comment', is_numeric($cid) && $cid > 0, "got: $cid");
 $cobj = get_comment($cid);
 check('comment content roundtrip', $cobj && $cobj->comment_content === 'Nice <3 & "post"', $cobj->comment_content ?? '');
@@ -140,19 +147,19 @@ foreach ($cron as $ts => $events) { if (is_array($events)) foreach ($events as $
 check('cron event scheduled + serialized', $found);
 
 // -- 15. search (LIKE %s%) -------------------------------------------------------------
-$wpdb->query("INSERT INTO {$wpdb->posts} (ID, post_title, post_content, post_status, post_type, post_date) VALUES (90003,'uniquezzz needle','body text','publish','post','2026-01-03 00:00:00')");
+$wpdb->query("INSERT INTO {$wpdb->posts} (ID, post_title, post_content, post_status, post_type, post_date) VALUES (990003,'uniquezzz needle','body text','publish','post','2026-01-03 00:00:00')");
 $s = new WP_Query(['s' => 'uniquezzz', 'post_type' => 'post', 'fields' => 'ids']);
-check('WP_Query search', in_array(90003, array_map('intval', $s->posts)), implode(',', $s->posts));
+check('WP_Query search', in_array(990003, array_map('intval', $s->posts)), implode(',', $s->posts));
 
 // -- 16. archive date query YEAR/MONTH ---------------------------------------------------
-$wpdb->query("INSERT INTO {$wpdb->posts} (ID, post_title, post_status, post_type, post_date, post_date_gmt) VALUES (90004,'arch1','publish','post','2025-03-15 10:00:00','2025-03-15 10:00:00')");
+$wpdb->query("INSERT INTO {$wpdb->posts} (ID, post_title, post_status, post_type, post_date, post_date_gmt) VALUES (990004,'arch1','publish','post','2025-03-15 10:00:00','2025-03-15 10:00:00')");
 $aq = new WP_Query(['date_query' => [['year' => 2025, 'month' => 3]], 'fields' => 'ids', 'post_type' => 'post']);
-check('date_query year/month', in_array(90004, array_map('intval', $aq->posts)), implode(',', $aq->posts));
+check('date_query year/month', in_array(990004, array_map('intval', $aq->posts)), implode(',', $aq->posts));
 
 // -- 17. meta_query (JOIN-heavy) -----------------------------------------------------------
-update_post_meta(90001, 'mq_key', 'mq_val');
+update_post_meta(990001, 'mq_key', 'mq_val');
 $mq = new WP_Query(['meta_query' => [['key' => 'mq_key', 'value' => 'mq_val']], 'fields' => 'ids', 'post_type' => 'post']);
-check('meta_query finds row', in_array(90001, array_map('intval', $mq->posts)), 'posts: ' . implode(',', $mq->posts));
+check('meta_query finds row', in_array(990001, array_map('intval', $mq->posts)), 'posts: ' . implode(',', $mq->posts));
 
 // -- 18. term count update (JOIN UPDATE) ------------------------------------------------------
 $before = (int)$wpdb->get_var($wpdb->prepare("SELECT count FROM {$wpdb->term_taxonomy} WHERE term_id=%d", $cat['term_id']));
@@ -161,8 +168,8 @@ $after = (int)$wpdb->get_var($wpdb->prepare("SELECT count FROM {$wpdb->term_taxo
 check('term_taxonomy count incremented via JOIN UPDATE', $after === $before + 1, "before=$before after=$after");
 
 // -- 19. NOW() literal ---------------------------------------------------------------------
-$wpdb->query("INSERT INTO {$wpdb->posts} (ID, post_title, post_status, post_type, post_date, post_modified) VALUES (90005,'nowtest','publish','post',NOW(),NOW())");
-$nd = $wpdb->get_var("SELECT post_date FROM {$wpdb->posts} WHERE ID=90005");
+$wpdb->query("INSERT INTO {$wpdb->posts} (ID, post_title, post_status, post_type, post_date, post_modified) VALUES (990005,'nowtest','publish','post',NOW(),NOW())");
+$nd = $wpdb->get_var("SELECT post_date FROM {$wpdb->posts} WHERE ID=990005");
 check('NOW() evaluated (not literal)', $nd !== 'NOW()' && strtotime((string)$nd) !== false, "stored: " . var_export($nd, true));
 
 // -- 20. arithmetic UPDATE (count = count + 1) -------------------------------------------------

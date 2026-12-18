@@ -2,7 +2,7 @@
 /**
  * Plugin Name: HTML Database Drop-in
  * Description: Esoteric HTML-based database engine for WordPress - replaces MySQL with flat HTML files.
- * Version: 3.0.0
+ * Version: 4.0.0
  *
  * Architecture (v3 - Sharded Storage):
  *   - Each table is a folder: html_db/{table}/ with chunk files and an append-only WAL.
@@ -35,7 +35,10 @@ namespace HtmlDatabase\Core {
 
     use SplFileObject;
     use RuntimeException;
+    use HtmlDatabase\Parser\SqlValue;
     use function HtmlDatabase\Parser\likeToRegex;
+    use function HtmlDatabase\Parser\isValidSqlRegex;
+    use function HtmlDatabase\Parser\sqlRegexPattern;
 
     /**
      * Immutable runtime configuration.
@@ -59,6 +62,15 @@ namespace HtmlDatabase\Core {
             int           $chunkSize        = 500,
             int           $compactThreshold = 200
         ) {
+            if (trim($basePath) === '') {
+                throw new \InvalidArgumentException('HtmlDB base path cannot be empty');
+            }
+            if ($chunkSize < 1) {
+                throw new \InvalidArgumentException('HtmlDB chunk size must be positive');
+            }
+            if ($compactThreshold < 1) {
+                throw new \InvalidArgumentException('HtmlDB compact threshold must be positive');
+            }
             $this->chunkSize        = $chunkSize;
             $this->compactThreshold = $compactThreshold;
             $this->browse           = \defined('HTMLDB_BROWSE') && HTMLDB_BROWSE === true;
@@ -139,6 +151,9 @@ namespace HtmlDatabase\Core {
         public function chunkForPk(int $pkValue, ?int $chunkSize = null): string
         {
             $size = $chunkSize ?? $this->config->chunkSize;
+            if ($size < 1) {
+                throw new \InvalidArgumentException('HtmlDB chunk size must be positive');
+            }
             $num = (int) ceil($pkValue / $size);
             if ($num < 1) $num = 1;
             return sprintf('chunk_%04d.html', $num);
@@ -152,6 +167,9 @@ namespace HtmlDatabase\Core {
         public function chunkRange(string $chunkFile, ?int $chunkSize = null): array
         {
             $size = $chunkSize ?? $this->config->chunkSize;
+            if ($size < 1) {
+                throw new \InvalidArgumentException('HtmlDB chunk size must be positive');
+            }
             if (preg_match('/chunk_(\d+)\.html$/', $chunkFile, $m)) {
                 $num = (int) $m[1];
                 $from = ($num - 1) * $size + 1;
@@ -173,11 +191,12 @@ namespace HtmlDatabase\Core {
         {
             // If we have a scalar PK equality condition, narrow to one chunk
             if ($pkCol !== null && isset($conditions[$pkCol]) && !is_array($conditions[$pkCol])) {
-                $pkVal = (int) $conditions[$pkCol];
-                if ($pkVal > 0) {
+                $rawPk = (string) $conditions[$pkCol];
+                $pkVal = (int) $rawPk;
+                $canonicalInteger = $rawPk === (string) $pkVal && $pkVal > 0;
+                if ($canonicalInteger) {
                     $chunk = $this->chunkForPk($pkVal, $chunkSize);
-                    $path  = $tableDir . '/' . $chunk;
-                    // If the specific chunk doesn't exist yet (data only in WAL), return empty
+                    $path = $tableDir . '/' . $chunk;
                     return file_exists($path) ? [$chunk] : [];
                 }
             }
@@ -233,6 +252,11 @@ namespace HtmlDatabase\Core {
         public function seqPath(string $table): string
         {
             return $this->tableDir($table) . '/.seq';
+        }
+
+        public function tableLockPath(string $table): string
+        {
+            return rtrim($this->config->basePath, '/') . '/.table-' . hash('sha256', $table) . '.lock';
         }
 
         /**
@@ -317,8 +341,10 @@ namespace HtmlDatabase\Core {
             array  $columnNames,
             int    $rowFrom,
             int    $rowTo,
-            int    $totalRows
+            int    $totalRows,
+            ?int   $chunkSize = null
         ): string {
+            $chunkSize ??= $this->config->chunkSize;
             $prevLink = $chunkNum > 1
                 ? sprintf('<a href="chunk_%04d.html">◄ Prev</a>', $chunkNum - 1)
                 : '<span class="disabled">◄ Prev</span>';
@@ -348,7 +374,7 @@ namespace HtmlDatabase\Core {
     <nav>
       <a href="_index.html">⌂ Index</a> | {$nav}
     </nav>
-    <p class="info">Rows {$rowFrom}-{$rowTo} of {$totalRows} | Chunk size: {$this->config->chunkSize}</p>
+    <p class="info">Rows {$rowFrom}-{$rowTo} of {$totalRows} | Chunk size: {$chunkSize}</p>
   </header>
   <table id="{$table}">
     <thead>{$thead}</thead>
@@ -358,7 +384,7 @@ namespace HtmlDatabase\Core {
   </table>
   <footer>
     <nav>{$nav}</nav>
-    <p>HtmlDB v3.0 • Generated {$this->timestamp()}</p>
+    <p>HtmlDB v4.0 • Generated {$this->timestamp()}</p>
   </footer>
 </body>
 </html>
@@ -382,7 +408,8 @@ HTML;
             $size       = $chunkSize ?? $this->config->chunkSize;
             $chunkLinks = '';
             foreach ($chunks as $i => $chunkFile) {
-                $num   = $i + 1;
+                preg_match('/chunk_(\d+)\.html$/', $chunkFile, $matches);
+                $num = isset($matches[1]) ? (int) $matches[1] : $i + 1;
                 $range = (($num - 1) * $size + 1) . '-' . ($num * $size);
                 $chunkLinks .= "      <li><a href=\"{$chunkFile}\">Chunk {$num}</a> - rows {$range}</li>\n";
             }
@@ -408,7 +435,7 @@ HTML;
 {$chunkLinks}
   </ul>
   <footer>
-    <p>HtmlDB v3.0 • Generated {$this->timestamp()}</p>
+    <p>HtmlDB v4.0 • Generated {$this->timestamp()}</p>
   </footer>
 </body>
 </html>
@@ -448,7 +475,7 @@ HTML;
 {$tableLinks}
   </ul>
   <footer>
-    <p>HtmlDB v3.0 • Generated {$this->timestamp()}</p>
+    <p>HtmlDB v4.0 • Generated {$this->timestamp()}</p>
   </footer>
 </body>
 </html>
@@ -492,7 +519,7 @@ HTML;
     </tbody>
   </table>
   <footer>
-    <p>HtmlDB v3.0 • WAL snapshot {$ts}</p>
+    <p>HtmlDB v4.0 • WAL snapshot {$ts}</p>
   </footer>
 </body>
 </html>
@@ -522,6 +549,10 @@ HTML;
 
         /** In-memory cache of table schemas (per-request). */
         private array $schemaCache = [];
+
+        private array $tableLocks = [];
+        private array $tableLockDepth = [];
+        private array $walLockHeld = [];
 
         public function __construct(private Configuration $config)
         {
@@ -712,80 +743,61 @@ HTML;
          */
         public function readRows(string $table, array $conditions = [], array $inConditions = [], ?string $pkCol = null): array
         {
+            if (isset($conditions['__impossible__']) || isset($conditions['__contradiction__'])) {
+                return [];
+            }
             $tableDir = $this->router->tableDir($table);
             if (!is_dir($tableDir)) {
                 return [];
             }
-
             if ($pkCol === null) {
                 $pkCol = $this->resolvePkColumn($table);
             }
 
-            // 1. Determine which chunks to read
             $chunkFiles = $this->router->resolveChunks($tableDir, $pkCol, $conditions, $this->tableChunkSize($table));
-
-            // PK equality filter for the WAL pass (perf: a point read must
-            // not merge unrelated WAL entries - audit PERF-04).
-            $pkFilter = null;
-            if ($pkCol !== null && isset($conditions[$pkCol]) && !is_array($conditions[$pkCol])) {
-                $pkFilter = (string) $conditions[$pkCol];
-            }
-
-            // 2. Read rows from chunks. Identity is rowKey() - the PK value
-            // when the table has one, the content hash otherwise - so chunk
-            // rows and WAL entries for the same row share one key (audit
-            // COR-26: the old count($rows) fallback keys collided after
-            // tombstones and never matched hash-keyed WAL entries).
             $rows = [];
+            $tombstones = [];
             foreach ($chunkFiles as $chunkFile) {
-                $chunkPath = $tableDir . '/' . $chunkFile;
-                $chunkRows = $this->parseHtmlRows($chunkPath);
-                foreach ($chunkRows as $row) {
-                    $rows[$this->rowKey($table, $row['data'])] = $row;
+                foreach ($this->parseHtmlRows($tableDir . '/' . $chunkFile) as $row) {
+                    $key = $this->rowKey($table, $row['data']);
+                    if (!isset($rows[$key]) || $row['tx'] >= $rows[$key]['tx']) {
+                        $rows[$key] = $row;
+                    }
                 }
             }
 
-            // 3. Read and merge WAL entries (WAL wins by higher TX)
             $walPath = $this->router->walPath($table);
             if (file_exists($walPath)) {
                 $walEntries = $this->parseWalEntries($walPath);
+                usort($walEntries, static fn(array $a, array $b): int => $a['tx'] <=> $b['tx']);
                 foreach ($walEntries as $entry) {
-                    $pk  = (string) $entry['pk'];
-                    if ($pk === '' || $pk === '0') {
-                        // Derive identity exactly like the write path did.
-                        $pk = ($pkCol !== null && isset($entry['data'][$pkCol]) && (string) $entry['data'][$pkCol] !== '')
-                            ? (string) $entry['data'][$pkCol]
-                            : $this->rowKey($table, $entry['data']);
+                    $key = (string) $entry['pk'];
+                    if ($key === '' || $key === '0') {
+                        $key = $this->rowKey($table, $entry['data']);
                     }
-                    if ($pkFilter !== null && $pk !== $pkFilter) {
+                    $currentTx = $rows[$key]['tx'] ?? ($tombstones[$key] ?? -1);
+                    if ($entry['tx'] < $currentTx) {
                         continue;
                     }
-                    $op  = $entry['op'];
-                    $key = $pk;
-
-                    if ($op === 'delete') {
+                    if ($entry['op'] === 'delete') {
                         unset($rows[$key]);
-                    } elseif ($op === 'update') {
-                        if (isset($rows[$key])) {
-                            // Merge: existing data + WAL update
-                            $rows[$key]['data'] = array_merge($rows[$key]['data'], $entry['data']);
-                            $rows[$key]['tx']   = $entry['tx'];
-                            // No-PK tables: row identity is its content hash,
-                            // re-key so later entries find the mutated row.
-                            if ($pkCol === null) {
-                                $newKey = $this->rowKey($table, $rows[$key]['data']);
-                                if ($newKey !== $key) {
-                                    $rows[$newKey] = $rows[$key];
-                                    unset($rows[$key]);
-                                }
-                            }
-                        } else {
-                            // Update for a row not in chunks - treat as full row
-                            $rows[$pkCol === null ? $this->rowKey($table, $entry['data']) : $key]
-                                = ['data' => $entry['data'], 'tx' => $entry['tx']];
-                        }
-                    } elseif ($op === 'insert') {
-                        $rows[$key] = ['data' => $entry['data'], 'tx' => $entry['tx']];
+                        $tombstones[$key] = $entry['tx'];
+                        continue;
+                    }
+                    if ($entry['op'] === 'update') {
+                        $data = isset($rows[$key])
+                            ? array_merge($rows[$key]['data'], $entry['data'])
+                            : $entry['data'];
+                        $newKey = $this->rowKey($table, $data);
+                        unset($rows[$key]);
+                        $rows[$newKey] = ['data' => $data, 'tx' => $entry['tx']];
+                        unset($tombstones[$key]);
+                        continue;
+                    }
+                    if ($entry['op'] === 'insert') {
+                        $newKey = ($key !== '' && $key !== '0') ? $key : $this->rowKey($table, $entry['data']);
+                        $rows[$newKey] = ['data' => $entry['data'], 'tx' => $entry['tx']];
+                        unset($tombstones[$newKey]);
                     }
                 }
             }
@@ -807,9 +819,21 @@ HTML;
          */
         public function rowKey(string $table, array $data): string
         {
-            $pkCol = $this->resolvePkColumn($table);
-            if ($pkCol !== null && isset($data[$pkCol]) && (string) $data[$pkCol] !== '') {
-                return (string) $data[$pkCol];
+            $pkColumns = $this->resolvePkColumns($table);
+            if ($pkColumns !== []) {
+                $parts = [];
+                $complete = true;
+                foreach ($pkColumns as $pkColumn) {
+                    if (!array_key_exists($pkColumn, $data) || $data[$pkColumn] === null
+                        || (string) $data[$pkColumn] === '') {
+                        $complete = false;
+                        break;
+                    }
+                    $parts[] = (string) $data[$pkColumn];
+                }
+                if ($complete) {
+                    return count($parts) === 1 ? $parts[0] : 'composite:' . implode("\x1F", $parts);
+                }
             }
             $json = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
             return md5($json === false ? serialize($data) : $json);
@@ -826,89 +850,18 @@ HTML;
          */
         public function findMatchingRows(string $table, array $conditions): array
         {
-            // "WHERE 0=1" style contradiction: match nothing.
-            if (isset($conditions['__impossible__'])) {
+            if (isset($conditions['__impossible__']) || isset($conditions['__contradiction__'])) {
                 return [];
             }
 
             $allRows = $this->readRows($table, $this->stripSentinelsForRouting($conditions));
             $matched = [];
-
             foreach ($allRows as $row) {
                 $data = $row['data'];
                 $match = true;
-                foreach ($conditions as $col => $val) {
-                    if ($col === '__impossible__') { $match = false; break; }
-                    if (is_array($val) && isset($val['__in__'])) {
-                        if (!in_array((string)($data[$col] ?? ''), array_map('strval', $val['__in__']), true)) {
-                            $match = false;
-                            break;
-                        }
-                        continue;
-                    }
-                    if (is_array($val) && isset($val['__not_in__'])) {
-                        if (in_array((string)($data[$col] ?? ''), array_map('strval', $val['__not_in__']), true)) {
-                            $match = false;
-                            break;
-                        }
-                        continue;
-                    }
-                    if (is_array($val) && isset($val['__neq__'])) {
-                        $dv = (string)($data[$col] ?? '');
-                        $hit = false;
-                        foreach ($val['__neq__'] as $rejected) {
-                            if ($dv === (string) $rejected) { $hit = true; break; }
-                        }
-                        if ($hit) { $match = false; break; }
-                        continue;
-                    }
-                    if (is_array($val) && isset($val['__is_null__'])) {
-                        // NULL is emulated as '' (audit COR-12).
-                        if ((string)($data[$col] ?? '') !== '') { $match = false; break; }
-                        continue;
-                    }
-                    if (is_array($val) && isset($val['__like__'])) {
-                        if (!preg_match('/^' . likeToRegex($val['__like__']) . '$/is', (string)($data[$col] ?? ''))) {
-                            $match = false;
-                            break;
-                        }
-                        continue;
-                    }
-                    if (is_array($val) && isset($val['__not_like__'])) {
-                        if (preg_match('/^' . likeToRegex($val['__not_like__']) . '$/is', (string)($data[$col] ?? ''))) {
-                            $match = false;
-                            break;
-                        }
-                        continue;
-                    }
-                    if (is_array($val) && isset($val['__cmp__'])) {
-                        [$cv, $op] = $val['__cmp__'];
-                        $dv = $data[$col] ?? '';
-                        if (is_numeric($dv) && is_numeric($cv)) { $a = (float)$dv; $b = (float)$cv; }
-                        else { $a = (string)$dv; $b = (string)$cv; }
-                        $ok = match ($op) {
-                            '>'  => $a > $b,
-                            '>=' => $a >= $b,
-                            '<'  => $a < $b,
-                            '<=' => $a <= $b,
-                            default => false,
-                        };
-                        if (!$ok) { $match = false; break; }
-                        continue;
-                    }
-                    if (is_array($val) && isset($val['__between__'])) {
-                        $dv = $data[$col] ?? '';
-                        $bt = $val['__between__'];
-                        if (is_numeric($dv) && is_numeric($bt['low']) && is_numeric($bt['high'])) {
-                            $ok = (float) $dv >= (float) $bt['low'] && (float) $dv <= (float) $bt['high'];
-                        } else {
-                            $ok = (string) $dv >= (string) $bt['low'] && (string) $dv <= (string) $bt['high'];
-                        }
-                        if ($bt['not']) $ok = !$ok;
-                        if (!$ok) { $match = false; break; }
-                        continue;
-                    }
-                    if (!array_key_exists($col, $data) || (string) $data[$col] !== (string) $val) {
+                foreach ($conditions as $col => $condition) {
+                    if ($col === '__impossible__' || $col === '__contradiction__'
+                        || !$this->conditionMatches($data, (string) $col, $condition)) {
                         $match = false;
                         break;
                     }
@@ -917,8 +870,103 @@ HTML;
                     $matched[] = $data;
                 }
             }
-
             return $matched;
+        }
+
+        private function conditionMatches(array $data, string $col, mixed $condition): bool
+        {
+            if (is_array($condition) && array_key_exists('__and__', $condition)) {
+                foreach ($condition['__and__'] as $part) {
+                    if (!$this->conditionMatches($data, $col, $part)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            $value = array_key_exists($col, $data) ? $data[$col] : null;
+            $stringValue = (string) $value;
+            if (is_array($condition)) {
+                if (array_key_exists('__in__', $condition)) {
+                    return in_array($stringValue, array_map('strval', $condition['__in__']), true);
+                }
+                if (array_key_exists('__not_in__', $condition)) {
+                    return !in_array($stringValue, array_map('strval', $condition['__not_in__']), true);
+                }
+                if (array_key_exists('__neq__', $condition)) {
+                    foreach ($condition['__neq__'] as $rejected) {
+                        if ($stringValue === (string) $rejected) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                if (array_key_exists('__is_null__', $condition)) {
+                    return !array_key_exists($col, $data) || $value === null;
+                }
+                if (array_key_exists('__not_null__', $condition)) {
+                    return array_key_exists($col, $data) && $value !== null;
+                }
+                if (array_key_exists('__like__', $condition)) {
+                    return (bool) preg_match('/^' . likeToRegex($condition['__like__']) . '$/isu', $stringValue);
+                }
+                if (array_key_exists('__not_like__', $condition)) {
+                    return !preg_match('/^' . likeToRegex($condition['__not_like__']) . '$/isu', $stringValue);
+                }
+                if (array_key_exists('__regexp__', $condition)) {
+                    return isValidSqlRegex($condition['__regexp__'])
+                        && (bool) preg_match(sqlRegexPattern($condition['__regexp__']), $stringValue);
+                }
+                if (array_key_exists('__not_regexp__', $condition)) {
+                    return isValidSqlRegex($condition['__not_regexp__'])
+                        && !preg_match(sqlRegexPattern($condition['__not_regexp__']), $stringValue);
+                }
+                if (array_key_exists('__cmp__', $condition)) {
+                    [$expected, $op] = $condition['__cmp__'];
+                    if (is_numeric($value) && is_numeric($expected)) {
+                        $actualNumber = (float) $value;
+                        $expectedNumber = (float) $expected;
+                        return match ($op) {
+                            '>' => $actualNumber > $expectedNumber,
+                            '>=' => $actualNumber >= $expectedNumber,
+                            '<' => $actualNumber < $expectedNumber,
+                            '<=' => $actualNumber <= $expectedNumber,
+                            default => false,
+                        };
+                    }
+                    $actualString = (string) $value;
+                    $expectedString = (string) $expected;
+                    return match ($op) {
+                        '>' => $actualString > $expectedString,
+                        '>=' => $actualString >= $expectedString,
+                        '<' => $actualString < $expectedString,
+                        '<=' => $actualString <= $expectedString,
+                        default => false,
+                    };
+                }
+                if (array_key_exists('__between__', $condition)) {
+                    $between = $condition['__between__'];
+                    if (!isset($between['low'], $between['high'])) {
+                        return false;
+                    }
+                    if (is_numeric($value) && is_numeric($between['low']) && is_numeric($between['high'])) {
+                        $result = (float) $value >= (float) $between['low']
+                            && (float) $value <= (float) $between['high'];
+                    } else {
+                        $result = $stringValue >= (string) $between['low']
+                            && $stringValue <= (string) $between['high'];
+                    }
+                    return !empty($between['not']) ? !$result : $result;
+                }
+                return false;
+            }
+            if (!array_key_exists($col, $data)) {
+                return false;
+            }
+            if ($condition === null) {
+                return $value === null;
+            }
+            return $value !== null && $stringValue === (string) $condition;
         }
 
         /**
@@ -958,9 +1006,19 @@ HTML;
          * Append an update WAL entry targeting one PK directly, without
          * scanning the whole table (used by upsert paths).
          */
-        public function updateRowsByPk(string $table, string $pk, array $setValues, int $txId): int
+        public function findRowByKey(string $table, string $key): ?array
         {
-            $existing = $this->findRowByPk($table, $pk);
+            foreach ($this->readRows($table) as $row) {
+                if ($this->rowKey($table, $row['data']) === $key) {
+                    return $row['data'];
+                }
+            }
+            return null;
+        }
+
+        public function updateRowByKey(string $table, string $key, array $setValues, int $txId): int
+        {
+            $existing = $this->findRowByKey($table, $key);
             if ($existing === null) {
                 return 0;
             }
@@ -978,10 +1036,15 @@ HTML;
                 }
             }
             $merged = array_merge($existing, $resolved);
-            $this->appendToWal($table, $this->buildWalEntry($merged, 'update', $txId, $pk));
+            $this->appendToWal($table, $this->buildWalEntry($merged, 'update', $txId, $key));
             $this->incrementMeta($table, 'wal_entries', 1);
             $this->maybeCompact($table);
             return 1;
+        }
+
+        public function updateRowsByPk(string $table, string $pk, array $setValues, int $txId): int
+        {
+            return $this->updateRowByKey($table, $pk, $setValues, $txId);
         }
 
         /**
@@ -996,7 +1059,11 @@ HTML;
                     return (string) $c['then'];
                 }
             }
-            return $case['else'] ?? '';
+            $else = $case['else'] ?? null;
+            if (is_array($else) && isset($else['__column__'])) {
+                return (string) ($row[$else['__column__']] ?? '');
+            }
+            return (string) ($else ?? '');
         }
 
         /**
@@ -1027,17 +1094,28 @@ HTML;
             if (!is_dir($dir)) {
                 return;
             }
-            $lockFile = $this->acquireCompactLock($dir, blocking: true);
-            foreach (scandir($dir) ?: [] as $f) {
-                if ($f === '.' || $f === '..') continue;
-                @unlink($dir . '/' . $f);
+            $lockFile = $this->acquireCompactLock($dir, true);
+            if ($lockFile === null) {
+                throw new RuntimeException("Unable to lock table for drop: {$table}");
             }
-            @rmdir($dir);
-            if ($lockFile !== null) {
-                $lockFile->flock(LOCK_UN);
+            try {
+                foreach (scandir($dir) ?: [] as $file) {
+                    if ($file === '.' || $file === '..') {
+                        continue;
+                    }
+                    $path = $dir . '/' . $file;
+                    if (!@unlink($path) && file_exists($path)) {
+                        throw new RuntimeException("Unable to remove table file: {$path}");
+                    }
+                }
+                if (!@rmdir($dir) && is_dir($dir)) {
+                    throw new RuntimeException("Unable to remove table directory: {$dir}");
+                }
+                unset($this->metaCache[$table], $this->schemaCache[$table]);
+                $this->rebuildDatabaseIndex();
+            } finally {
+                $this->releaseCompactLock($dir, $lockFile);
             }
-            unset($this->metaCache[$table]);
-            unset($this->schemaCache[$table]);
         }
 
         /**
@@ -1054,33 +1132,34 @@ HTML;
             if (!is_dir($dir)) {
                 return;
             }
-            $lockFile = $this->acquireCompactLock($dir, blocking: true);
-
-            $oldMeta   = $this->readMeta($table);
-            $oldChunk  = (int) ($oldMeta['chunk_size'] ?? 0);
-            $oldPk     = $this->resolvePkColumn($table);
-
-            foreach (scandir($dir) ?: [] as $f) {
-                if (preg_match('/^(chunk_.*|wal.*|_index\.html|_meta\.json|\.seq)$/', $f)) {
-                    @unlink($dir . '/' . $f);
-                }
+            $lockFile = $this->acquireCompactLock($dir, true);
+            if ($lockFile === null) {
+                throw new RuntimeException("Unable to lock table for truncate: {$table}");
             }
-            $this->metaCache[$table] = [
-                'table'       => $table,
-                'pk'          => $oldPk,
-                'chunk_size'  => $oldChunk > 0 ? $oldChunk : $this->config->chunkSize,
-                'chunks'      => 0,
-                'total_rows'  => 0,
-                'wal_entries' => 0,
-                'updated_at'  => gmdate('Y-m-d\TH:i:s\Z'),
-            ];
-            $metaPath = $this->router->metaPath($table);
-            $tmpMeta  = $metaPath . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
-            @file_put_contents($tmpMeta, json_encode($this->metaCache[$table], JSON_PRETTY_PRINT));
-            @rename($tmpMeta, $metaPath);
-
-            if ($lockFile !== null) {
-                $lockFile->flock(LOCK_UN);
+            try {
+                $oldMeta = $this->readMeta($table);
+                $oldChunk = (int) ($oldMeta['chunk_size'] ?? 0);
+                $oldPk = $this->resolvePkColumn($table);
+                foreach (scandir($dir) ?: [] as $file) {
+                    if (preg_match('/^(chunk_.*|wal.*|_index\.html|_meta\.json|\.seq)$/', $file)) {
+                        $path = $dir . '/' . $file;
+                        if (!@unlink($path) && file_exists($path)) {
+                            throw new RuntimeException("Unable to truncate table file: {$path}");
+                        }
+                    }
+                }
+                $this->metaCache[$table] = [
+                    'table' => $table,
+                    'pk' => $oldPk,
+                    'chunk_size' => $oldChunk > 0 ? $oldChunk : $this->config->chunkSize,
+                    'chunks' => 0,
+                    'total_rows' => 0,
+                    'wal_entries' => 0,
+                    'updated_at' => gmdate('Y-m-d\TH:i:s\Z'),
+                ];
+                $this->rebuildMetaAndIndex($table);
+            } finally {
+                $this->releaseCompactLock($dir, $lockFile);
             }
         }
 
@@ -1091,12 +1170,33 @@ HTML;
          */
         private function acquireCompactLock(string $tableDir, bool $blocking): ?SplFileObject
         {
-            $lockFile = new SplFileObject($tableDir . '/.compact.lock', 'c+');
+            $table = basename($tableDir);
+            if (isset($this->tableLockDepth[$table]) && $this->tableLockDepth[$table] > 0) {
+                $this->tableLockDepth[$table]++;
+                return $this->tableLocks[$table];
+            }
+            $lockFile = new SplFileObject($this->router->tableLockPath($table), 'c+');
             $flags = $blocking ? LOCK_EX : (LOCK_EX | LOCK_NB);
             if (!$lockFile->flock($flags)) {
                 return null;
             }
+            $this->tableLocks[$table] = $lockFile;
+            $this->tableLockDepth[$table] = 1;
             return $lockFile;
+        }
+
+        private function releaseCompactLock(string $tableDir, SplFileObject $lockFile): void
+        {
+            $table = basename($tableDir);
+            if (!isset($this->tableLockDepth[$table])) {
+                return;
+            }
+            $this->tableLockDepth[$table]--;
+            if ($this->tableLockDepth[$table] > 0) {
+                return;
+            }
+            $lockFile->flock(LOCK_UN);
+            unset($this->tableLocks[$table], $this->tableLockDepth[$table]);
         }
 
         /**
@@ -1136,7 +1236,7 @@ HTML;
             if (file_exists($path)) {
                 $decoded = json_decode((string) @file_get_contents($path), true);
                 if (is_array($decoded) && isset($decoded['columns'])) {
-                    $decoded += ['pk' => null, 'auto' => null, 'defaults' => [], 'unique' => []];
+                    $decoded += ['pk' => null, 'auto' => null, 'pk_cols' => [], 'defaults' => [], 'unique' => []];
                     $this->schemaCache[$table] = $decoded;
                     return $decoded;
                 }
@@ -1151,7 +1251,10 @@ HTML;
         public function writeSchema(string $table, array $schema): void
         {
             $this->ensureTable($table);
-            $schema += ['pk' => null, 'auto' => null, 'columns' => [], 'defaults' => [], 'unique' => []];
+            $schema += ['pk' => null, 'auto' => null, 'pk_cols' => [], 'columns' => [], 'defaults' => [], 'unique' => []];
+            if ($schema['pk_cols'] === [] && !empty($schema['pk'])) {
+                $schema['pk_cols'] = [(string) $schema['pk']];
+            }
             $path = $this->router->schemaPath($table);
             $tmp  = $path . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
             @file_put_contents($tmp, json_encode($schema, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), LOCK_EX);
@@ -1278,11 +1381,8 @@ HTML;
         public function compact(string $table): void
         {
             $tableDir = $this->router->tableDir($table);
-            $lockPath = $tableDir . '/.compact.lock';
-
-            $lockFile = new SplFileObject($lockPath, 'c+');
-            if (!$lockFile->flock(LOCK_EX | LOCK_NB)) {
-                // Another process is compacting - skip
+            $lockFile = $this->acquireCompactLock($tableDir, false);
+            if ($lockFile === null) {
                 return;
             }
 
@@ -1302,7 +1402,7 @@ HTML;
                     // fold them back into wal.html so the normal path
                     // below picks them up.
                     $this->requeueProcessingFiles($table, $leftovers);
-                    return;
+                    $leftovers = [];
                 }
 
                 $processingPath = $tableDir . '/wal.processing.'
@@ -1341,40 +1441,39 @@ HTML;
                     }
                 }
 
-                // Apply WAL entries in file (TX) order
+                usort($walEntries, static fn(array $a, array $b): int => $a['tx'] <=> $b['tx']);
+                $tombstones = [];
                 foreach ($walEntries as $entry) {
                     $pk = (string) $entry['pk'];
+                    $key = ($pk !== '' && $pk !== '0') ? $pk : $this->rowKey($table, $entry['data']);
+                    $currentTx = $rowsByKey[$key]['tx'] ?? ($tombstones[$key] ?? -1);
+                    if ($entry['tx'] < $currentTx) {
+                        continue;
+                    }
                     if ($entry['op'] === 'delete') {
-                        if ($pk !== '' && $pk !== '0') {
-                            unset($rowsByKey[$pk]);
-                        } else {
-                            // Hash-keyed tombstone: match by content
-                            foreach ($rowsByKey as $k => $r) {
-                                if ($this->rowKey($table, $r['data']) === $k
-                                    && $this->rowMatches($table, $r['data'], $entry['data'])) {
-                                    unset($rowsByKey[$k]);
+                        if (isset($rowsByKey[$key])) {
+                            unset($rowsByKey[$key]);
+                        } elseif ($pk === '' || $pk === '0') {
+                            foreach ($rowsByKey as $candidateKey => $candidate) {
+                                if ($this->rowMatches($table, $candidate['data'], $entry['data'])) {
+                                    unset($rowsByKey[$candidateKey]);
                                     break;
                                 }
                             }
                         }
+                        $tombstones[$key] = $entry['tx'];
                     } elseif ($entry['op'] === 'update') {
-                        if ($pk !== '' && $pk !== '0' && isset($rowsByKey[$pk])) {
-                            $rowsByKey[$pk]['data'] = array_merge($rowsByKey[$pk]['data'], $entry['data']);
-                            $rowsByKey[$pk]['tx']   = $entry['tx'];
-                            if ($pkCol === null) {
-                                $newKey = $this->rowKey($table, $rowsByKey[$pk]['data']);
-                                if ($newKey !== $pk) {
-                                    $rowsByKey[$newKey] = $rowsByKey[$pk];
-                                    unset($rowsByKey[$pk]);
-                                }
-                            }
-                        } else {
-                            $rowsByKey[$pk !== '' && $pk !== '0' ? $pk : $this->rowKey($table, $entry['data'])]
-                                = ['data' => $entry['data'], 'tx' => $entry['tx']];
-                        }
-                    } else { // insert
-                        $rowsByKey[$pk !== '' && $pk !== '0' ? $pk : $this->rowKey($table, $entry['data'])]
-                            = ['data' => $entry['data'], 'tx' => $entry['tx']];
+                        $data = isset($rowsByKey[$key])
+                            ? array_merge($rowsByKey[$key]['data'], $entry['data'])
+                            : $entry['data'];
+                        $newKey = $this->rowKey($table, $data);
+                        unset($rowsByKey[$key]);
+                        $rowsByKey[$newKey] = ['data' => $data, 'tx' => $entry['tx']];
+                        unset($tombstones[$key]);
+                    } else {
+                        $newKey = ($key !== '' && $key !== '0') ? $key : $this->rowKey($table, $entry['data']);
+                        $rowsByKey[$newKey] = ['data' => $entry['data'], 'tx' => $entry['tx']];
+                        unset($tombstones[$newKey]);
                     }
                 }
 
@@ -1389,10 +1488,10 @@ HTML;
 
                 // Step 6: Update metadata. Chunk pages already carry exact
                 // totals, so skip the re-stamp pass.
-                $this->rebuildMetaAndIndex($table, restampChunks: false);
+                $this->rebuildMetaAndIndex($table, restampChunks: false, resetWalCounters: true);
 
             } finally {
-                $lockFile->flock(LOCK_UN);
+                $this->releaseCompactLock($tableDir, $lockFile);
             }
         }
 
@@ -1518,7 +1617,7 @@ HTML;
                 $this->rebuildMetaAndIndex($table, restampChunks: false);
             } finally {
                 if ($lockFile !== null) {
-                    $lockFile->flock(LOCK_UN);
+                    $this->releaseCompactLock($tableDir, $lockFile);
                 }
             }
         }
@@ -1633,8 +1732,8 @@ HTML;
         private function renderCell(string $column, mixed $value): string
         {
             $safeCol = htmlspecialchars($column, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-            $rawVal  = (string) $value;
-            if ($this->isSecretColumn($column)) {
+            $rawVal = $value === null ? SqlValue::NULL : (string) $value;
+            if ($this->isSecretColumn($column) && $value !== null) {
                 $rawVal = $this->encryptSecret($rawVal);
             }
             $safeVal = htmlspecialchars($rawVal, ENT_QUOTES | ENT_HTML5, 'UTF-8');
@@ -1822,7 +1921,9 @@ HTML;
                 $val = substr($trBlock, $valStart, $valEnd - $valStart);
                 $col = htmlspecialchars_decode($col, ENT_QUOTES | ENT_HTML5);
                 $val = htmlspecialchars_decode($val, ENT_QUOTES | ENT_HTML5);
-                if ($this->isSecretColumn($col)) {
+                if ($val === SqlValue::NULL) {
+                    $val = null;
+                } elseif ($val !== null && $this->isSecretColumn($col)) {
                     $val = $this->decryptSecret($val);
                 }
                 $data[$col] = $val;
@@ -1838,6 +1939,19 @@ HTML;
         private function extractPkFromPayload(string $table, array $payload): string
         {
             return $this->rowKey($table, $payload);
+        }
+
+        public function resolvePkColumns(string $table): array
+        {
+            $schema = $this->readSchema($table);
+            if ($schema !== null) {
+                if (!empty($schema['pk_cols']) && is_array($schema['pk_cols'])) {
+                    return array_values(array_map('strval', $schema['pk_cols']));
+                }
+                return !empty($schema['pk']) ? [(string) $schema['pk']] : [];
+            }
+            $pkColumn = $this->resolvePkColumn($table);
+            return $pkColumn === null ? [] : [$pkColumn];
         }
 
         /**
@@ -1887,15 +2001,18 @@ HTML;
             $columnNames = [];
             foreach ($rows as $row) {
                 $tbodyHtml .= $this->buildChunkRow($row['data'], $row['tx']);
-                if (empty($columnNames) && !empty($row['data'])) {
-                    $columnNames = array_keys($row['data']);
+                foreach (array_keys($row['data']) as $column) {
+                    if (!in_array($column, $columnNames, true)) {
+                        $columnNames[] = $column;
+                    }
                 }
             }
 
             // Calculate chunk number and range
             preg_match('/chunk_(\d+)\.html$/', $chunkFile, $cm);
-            $chunkNum  = (int) ($cm[1] ?? 1);
-            $range     = $this->router->chunkRange($chunkFile);
+            $chunkNum = (int) ($cm[1] ?? 1);
+            $chunkSize = $this->tableChunkSize($table);
+            $range = $this->router->chunkRange($chunkFile, $chunkSize);
 
             // Use provided total or detect from disk
             if ($knownTotalChunks !== null) {
@@ -1904,9 +2021,12 @@ HTML;
                 $allChunks = $this->router->listChunks($tableDir);
                 if (!in_array($chunkFile, $allChunks, true)) {
                     $allChunks[] = $chunkFile;
-                    sort($allChunks);
                 }
-                $totalChunks = count($allChunks);
+                $totalChunks = 1;
+                foreach ($allChunks as $allChunk) {
+                    preg_match('/chunk_(\d+)\.html$/', $allChunk, $allMatch);
+                    $totalChunks = max($totalChunks, (int) ($allMatch[1] ?? 1));
+                }
             }
 
             // Exact total when provided by the caller (compaction knows),
@@ -1921,7 +2041,8 @@ HTML;
                 $columnNames,
                 $range['from'],
                 $range['to'],
-                $totalRows
+                $totalRows,
+                $chunkSize
             );
 
             // Crash-safe write
@@ -1936,20 +2057,25 @@ HTML;
          *        totals. Compaction already stamps exact totals and passes
          *        false to avoid the second full I/O pass (audit PERF-03).
          */
-        private function rebuildMetaAndIndex(string $table, bool $restampChunks = true): void
+        private function rebuildMetaAndIndex(string $table, bool $restampChunks = true, bool $resetWalCounters = false): void
         {
             $tableDir = $this->router->tableDir($table);
-            $chunks   = $this->router->listChunks($tableDir);
-            $totalChunks = count($chunks);
-
-            // Single parse pass: count rows per chunk and overall
-            $totalRows = 0;
-            $chunkRows = [];
+            $chunks = $this->router->listChunks($tableDir);
+            $totalChunks = 1;
             foreach ($chunks as $chunkFile) {
-                $rows = $this->parseHtmlRows($tableDir . '/' . $chunkFile);
-                $totalRows += count($rows);
-                $chunkRows[$chunkFile] = $rows;
+                preg_match('/chunk_(\d+)\.html$/', $chunkFile, $chunkMatch);
+                $totalChunks = max($totalChunks, (int) ($chunkMatch[1] ?? 1));
             }
+
+            // Parse chunks once for optional navigation restamping.
+            $chunkRows = [];
+            $chunkTotalRows = 0;
+            foreach ($chunks as $chunkFile) {
+                $chunkRows[$chunkFile] = $this->parseHtmlRows($tableDir . '/' . $chunkFile);
+                $chunkTotalRows += count($chunkRows[$chunkFile]);
+            }
+
+            $totalRows = $resetWalCounters ? $chunkTotalRows : count($this->readRows($table));
 
             // Re-stamp chunk navigation with exact totals (only when the
             // caller could not do it itself while rewriting the chunks).
@@ -1962,7 +2088,7 @@ HTML;
             // Count WAL entries
             $walPath = $this->router->walPath($table);
             $walEntries = 0;
-            if (file_exists($walPath) && filesize($walPath) > 0) {
+            if (!$resetWalCounters && file_exists($walPath) && filesize($walPath) > 0) {
                 $entries = $this->parseWalEntries($walPath);
                 $walEntries = count($entries);
             }
@@ -2008,21 +2134,37 @@ HTML;
          */
         private function rebuildDatabaseIndex(): void
         {
-            $allTables = $this->listTables();
-            $tableInfos = [];
-            foreach ($allTables as $tbl) {
-                $meta = $this->readMeta($tbl);
-                $tableInfos[] = [
-                    'name'   => $tbl,
-                    'rows'   => $meta['total_rows'] ?? 0,
-                    'chunks' => $meta['chunks'] ?? 0,
-                ];
+            $lockFile = new SplFileObject(rtrim($this->config->basePath, '/') . '/.index.lock', 'c+');
+            if (!$lockFile->flock(LOCK_EX)) {
+                throw new RuntimeException('Unable to lock database index');
             }
-            $html = $this->pageBuilder->buildDatabaseIndex($tableInfos);
-            $path = rtrim($this->config->basePath, '/') . '/_index.html';
-            $tmp  = $path . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
-            file_put_contents($tmp, $html, LOCK_EX);
-            rename($tmp, $path);
+            try {
+                $allTables = $this->listTables();
+                $tableInfos = [];
+                foreach ($allTables as $tbl) {
+                    $meta = [];
+                    $metaPath = $this->router->metaPath($tbl);
+                    if (file_exists($metaPath)) {
+                        $decoded = json_decode((string) @file_get_contents($metaPath), true);
+                        if (is_array($decoded)) {
+                            $meta = $decoded;
+                        }
+                    }
+                    $tableInfos[] = [
+                        'name' => $tbl,
+                        'rows' => $meta['total_rows'] ?? 0,
+                        'chunks' => $meta['chunks'] ?? 0,
+                    ];
+                }
+                $html = $this->pageBuilder->buildDatabaseIndex($tableInfos);
+                $path = rtrim($this->config->basePath, '/') . '/_index.html';
+                $tmp = $path . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
+                if (file_put_contents($tmp, $html, LOCK_EX) === false || !rename($tmp, $path)) {
+                    throw new RuntimeException('Unable to write database index');
+                }
+            } finally {
+                $lockFile->flock(LOCK_UN);
+            }
         }
 
         /**
@@ -2074,57 +2216,79 @@ HTML;
          */
         private function incrementMetaMany(string $table, array $deltas): void
         {
-            $metaPath = $this->router->metaPath($table);
-            $lockPath = $this->router->tableDir($table) . '/.meta.lock';
-
-            $lf = @fopen($lockPath, 'c');
-            if ($lf) {
-                if (!@flock($lf, LOCK_EX)) {
-                    error_log("[HtmlDB] meta lock unavailable for {$table}; proceeding without it");
-                    fclose($lf);
-                    $lf = null;
+            $tableDir = $this->router->tableDir($table);
+            $lockFile = $this->acquireCompactLock($tableDir, true);
+            if ($lockFile === null) {
+                throw new RuntimeException("Unable to lock metadata for table: {$table}");
+            }
+            try {
+                $metaPath = $this->router->metaPath($table);
+                $meta = [];
+                if (file_exists($metaPath)) {
+                    $decoded = json_decode((string) @file_get_contents($metaPath), true);
+                    if (is_array($decoded)) {
+                        $meta = $decoded;
+                    }
                 }
-            } else {
-                error_log("[HtmlDB] unable to open meta lock {$lockPath}; proceeding without it");
-            }
+                $meta['table'] = $table;
+                $meta['pk'] = $this->resolvePkColumn($table);
+                $meta['chunks'] = count($this->router->listChunks($tableDir));
+                $chunkSize = (int) ($meta['chunk_size'] ?? 0);
+                $meta['chunk_size'] = $chunkSize > 0 ? $chunkSize : $this->config->chunkSize;
+                foreach ($deltas as $field => $delta) {
+                    $meta[$field] = (int) ($meta[$field] ?? 0) + (int) $delta;
+                }
+                $meta['updated_at'] = gmdate('Y-m-d\TH:i:s\Z');
 
-            // Re-read from disk (not the request cache) for the RMW cycle
-            $meta = [];
-            if (file_exists($metaPath)) {
-                $decoded = json_decode((string) @file_get_contents($metaPath), true);
-                if (is_array($decoded)) {
-                    $meta = $decoded;
+                $tmpMeta = $metaPath . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
+                if (file_put_contents($tmpMeta, json_encode($meta, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE)) === false
+                    || !rename($tmpMeta, $metaPath)) {
+                    throw new RuntimeException("Unable to write metadata for table: {$table}");
+                }
+                $this->metaCache[$table] = $meta;
+                $this->restampChunkTotals($table, $meta['total_rows']);
+
+                $indexHtml = $this->pageBuilder->buildIndexPage(
+                    $table,
+                    $this->router->listChunks($tableDir),
+                    $meta['total_rows'],
+                    $meta['wal_entries'],
+                    $meta['chunk_size']
+                );
+                $indexPath = $tableDir . '/_index.html';
+                $tmpIndex = $indexPath . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
+                if (file_put_contents($tmpIndex, $indexHtml, LOCK_EX) === false
+                    || !rename($tmpIndex, $indexPath)) {
+                    throw new RuntimeException("Unable to write table index for table: {$table}");
+                }
+                $this->rebuildDatabaseIndex();
+            } finally {
+                $this->releaseCompactLock($tableDir, $lockFile);
+                if (!empty($this->walLockHeld[$table])) {
+                    $this->releaseCompactLock($tableDir, $this->tableLocks[$table] ?? $lockFile);
+                    unset($this->walLockHeld[$table]);
                 }
             }
-            foreach ($deltas as $field => $delta) {
-                $meta[$field]    = (int) ($meta[$field] ?? 0) + (int) $delta;
-            }
-            $meta['updated_at'] = gmdate('Y-m-d\TH:i:s\Z');
+        }
 
-            $tmpMeta = $metaPath . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
-            @file_put_contents($tmpMeta, json_encode($meta, JSON_PRETTY_PRINT));
-            @rename($tmpMeta, $metaPath);
-            $this->metaCache[$table] = $meta;
-
-            // Keep the browsable index page in sync with live counts while we
-            // still hold the meta lock (chunk list only changes at compaction,
-            // row/WAL counters change on every mutation).
-            $chunks      = $this->router->listChunks($this->router->tableDir($table));
-            $indexHtml   = $this->pageBuilder->buildIndexPage(
-                $table,
-                $chunks,
-                (int) ($meta['total_rows'] ?? 0),
-                (int) ($meta['wal_entries'] ?? 0),
-                $this->tableChunkSize($table)
-            );
-            $indexPath = $this->router->tableDir($table) . '/_index.html';
-            $tmpIndex  = $indexPath . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
-            @file_put_contents($tmpIndex, $indexHtml, LOCK_EX);
-            @rename($tmpIndex, $indexPath);
-
-            if ($lf) {
-                flock($lf, LOCK_UN);
-                fclose($lf);
+        private function restampChunkTotals(string $table, int $totalRows): void
+        {
+            $tableDir = $this->router->tableDir($table);
+            $chunkSize = $this->tableChunkSize($table);
+            foreach ($this->router->listChunks($tableDir) as $chunkFile) {
+                $path = $tableDir . '/' . $chunkFile;
+                $html = @file_get_contents($path);
+                if ($html === false) {
+                    throw new RuntimeException("Unable to read chunk for navigation update: {$path}");
+                }
+                preg_match('/chunk_(\d+)\.html$/', $chunkFile, $matches);
+                $range = $this->router->chunkRange($chunkFile, $chunkSize);
+                $replacement = "Rows {$range['from']}-{$range['to']} of {$totalRows}";
+                $html = preg_replace('/Rows \d+-\d+ of \d+/', $replacement, $html, 1);
+                $tmp = $path . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
+                if ($html === null || file_put_contents($tmp, $html, LOCK_EX) === false || !rename($tmp, $path)) {
+                    throw new RuntimeException("Unable to update chunk navigation: {$path}");
+                }
             }
         }
 
@@ -2148,8 +2312,16 @@ HTML;
             if (!is_dir($dir)) {
                 @mkdir($dir, 0755, true);
             }
+            if (empty($this->tableLockDepth[$table])) {
+                $lockFile = $this->acquireCompactLock($dir, true);
+                if ($lockFile === null) {
+                    throw new RuntimeException("Unable to lock WAL for table: {$table}");
+                }
+                $this->walLockHeld[$table] = true;
+            }
 
-            for ($attempt = 0; $attempt < 3; $attempt++) {
+            try {
+                for ($attempt = 0; $attempt < 3; $attempt++) {
                 $fh = fopen($filePath, 'c+');
                 if (!$fh) {
                     throw new RuntimeException("Unable to open WAL: {$filePath}");
@@ -2211,7 +2383,14 @@ HTML;
                 return;
             }
 
-            throw new RuntimeException("WAL rotated repeatedly during append: {$filePath}");
+                throw new RuntimeException("WAL rotated repeatedly during append: {$filePath}");
+            } catch (\Throwable $e) {
+                if (!empty($this->walLockHeld[$table])) {
+                    $this->releaseCompactLock($dir, $this->tableLocks[$table]);
+                    unset($this->walLockHeld[$table]);
+                }
+                throw $e;
+            }
         }
 
         /**
@@ -2235,13 +2414,13 @@ HTML;
                 ? implode("\n", [
                     '# HtmlDB - browse mode: pages yes, raw internals no',
                     '<IfModule mod_authz_core.c>',
-                    '    <FilesMatch "(^\\.|\\.tmp$|\\.lock$|^_meta\\.json$|^_schema\\.json$|^_global\\.seq$)">',
+                    '    <FilesMatch "(^\\.|\\.tmp\\.|\\.tmp$|^wal\\.processing|\\.lock$|^_meta\\.json$|^_schema\\.json$|^_global\\.seq$)">',
                     '        Require all denied',
                     '    </FilesMatch>',
                     '    Require all granted',
                     '</IfModule>',
                     '<IfModule !mod_authz_core.c>',
-                    '    <FilesMatch "(^\\.|\\.tmp$|\\.lock$|^_meta\\.json$|^_schema\\.json$|^_global\\.seq$)">',
+                    '    <FilesMatch "(^\\.|\\.tmp\\.|\\.tmp$|^wal\\.processing|\\.lock$|^_meta\\.json$|^_schema\\.json$|^_global\\.seq$)">',
                     '        Order allow,deny',
                     '        Deny from all',
                     '    </FilesMatch>',
@@ -2296,7 +2475,7 @@ HTML;
         private function writeRetroCSS(string $path): void
         {
             $css = <<<'CSS'
-/* HtmlDB v3.0 - Retro Terminal Theme */
+/* HtmlDB v4.0 - Retro Terminal Theme */
 
 :root {
   --bg: #0a0a0a;
@@ -2520,6 +2699,11 @@ namespace HtmlDatabase\Parser {
      *   __case__     => ['cases'=>[...],'else'=>?] row-resolved CASE expr
      *   __delta__    => float                     arithmetic delta (col = col + N)
      */
+    final class SqlValue
+    {
+        public const NULL = "\x00HtmlDB_NULL\x00";
+    }
+
     final class ConditionSentinel
     {
         public const IN       = '__in__';
@@ -2531,6 +2715,10 @@ namespace HtmlDatabase\Parser {
         public const NEQ      = '__neq__';
         public const CASE     = '__case__';
         public const DELTA    = '__delta__';
+        public const AND      = '__and__';
+        public const REGEXP   = '__regexp__';
+        public const NOT_REGEXP = '__not_regexp__';
+        public const NOT_NULL = '__not_null__';
     }
 
     /**
@@ -2580,6 +2768,50 @@ namespace HtmlDatabase\Parser {
         return $out;
     }
 
+    function decodeSqlLiteral(string $literal): ?string
+    {
+        $literal = trim($literal);
+        $length = strlen($literal);
+        if ($length < 2 || ($literal[0] !== "'" && $literal[0] !== '"')) {
+            return null;
+        }
+        $quote = $literal[0];
+        $value = '';
+        for ($i = 1; $i < $length; $i++) {
+            $char = $literal[$i];
+            if ($char === '\\') {
+                $value .= $char;
+                if ($i + 1 < $length) {
+                    $value .= $literal[++$i];
+                }
+                continue;
+            }
+            if ($char === $quote) {
+                if (($literal[$i + 1] ?? '') === $quote) {
+                    $value .= $quote;
+                    $i++;
+                    continue;
+                }
+                if ($i !== $length - 1) {
+                    return null;
+                }
+                return stripslashes($value);
+            }
+            $value .= $char;
+        }
+        return null;
+    }
+
+    function sqlRegexPattern(string $pattern): string
+    {
+        return '~' . str_replace('~', '\\~', $pattern) . '~iu';
+    }
+
+    function isValidSqlRegex(string $pattern): bool
+    {
+        return @preg_match(sqlRegexPattern($pattern), '') !== false;
+    }
+
     /**
      * Compile a SQL LIKE pattern to a regex, honoring \% \_ \\ escapes.
      * Shared by the SELECT executor and the mutation WHERE parser.
@@ -2612,36 +2844,75 @@ namespace HtmlDatabase\Parser {
      */
     function parseInValues(string $raw): array
     {
-        $vals  = [];
-        $buf   = '';
+        $vals = [];
+        $buf = '';
         $inStr = false;
         $quote = '';
-        $len   = strlen($raw);
+        $escaped = false;
+        $hasValue = false;
+        $quotedValue = false;
+        $len = strlen($raw);
 
         for ($i = 0; $i < $len; $i++) {
             $ch = $raw[$i];
             if ($inStr) {
-                if ($ch === '\\' && $i + 1 < $len) { $buf .= $raw[++$i]; continue; }
+                if ($escaped) {
+                    $buf .= $ch;
+                    $escaped = false;
+                    $hasValue = true;
+                    continue;
+                }
+                if ($ch === '\\') {
+                    $escaped = true;
+                    $hasValue = true;
+                    continue;
+                }
                 if ($ch === $quote) {
-                    if (($raw[$i + 1] ?? '') === $quote) { $buf .= $quote; $i++; continue; }
+                    if (($raw[$i + 1] ?? '') === $quote) {
+                        $buf .= $quote;
+                        $i++;
+                        $hasValue = true;
+                        continue;
+                    }
                     $inStr = false;
+                    $quotedValue = true;
                     continue;
                 }
                 $buf .= $ch;
+                $hasValue = true;
                 continue;
             }
-            if ($ch === "'" || $ch === '"') { $inStr = true; $quote = $ch; continue; }
+            if (trim($ch) === '') {
+                continue;
+            }
+            if ($ch === "'" || $ch === '"') {
+                $inStr = true;
+                $quote = $ch;
+                $hasValue = true;
+                continue;
+            }
             if ($ch === ',') {
-                $t = trim($buf);
-                if ($t !== '') $vals[] = $t;
+                $value = $quotedValue ? $buf : trim($buf);
+                if ($hasValue || $value !== '') {
+                    $vals[] = $value;
+                }
                 $buf = '';
+                $hasValue = false;
+                $quotedValue = false;
                 continue;
             }
             $buf .= $ch;
+            if (trim($ch) !== '') {
+                $hasValue = true;
+            }
         }
-        $t = trim($buf);
-        if ($t !== '') $vals[] = $t;
-
+        if ($inStr || $escaped) {
+            return [];
+        }
+        $value = $quotedValue ? $buf : trim($buf);
+        if ($hasValue || $value !== '') {
+            $vals[] = $value;
+        }
         return $vals;
     }
 
@@ -2756,8 +3027,8 @@ namespace HtmlDatabase\Parser {
             return $sql;
         }
 
-        $skeleton = preg_replace('/\b[a-zA-Z0-9_]+\.\*/', '*', $skeleton);
-        $skeleton = preg_replace('/\b[a-zA-Z0-9_]+\.([a-zA-Z0-9_]+)/', '$1', $skeleton);
+        $skeleton = preg_replace('/(?<![a-zA-Z0-9_])[a-zA-Z_][a-zA-Z0-9_]*\.\*/', '*', $skeleton);
+        $skeleton = preg_replace('/(?<![a-zA-Z0-9_])[a-zA-Z_][a-zA-Z0-9_]*\.([a-zA-Z_][a-zA-Z0-9_]*)/', '$1', $skeleton);
 
         if ($literals !== []) {
             $skeleton = preg_replace_callback(
@@ -2790,71 +3061,67 @@ namespace HtmlDatabase\Parser {
          */
         public function tokenize(string $sql): ?array
         {
-            $sql = trim($sql);
-
-            // 1. Strip trailing semicolons
-            $sql = rtrim($sql, "; \t\n\r");
-
-            // 2. Capture ON DUPLICATE KEY UPDATE clause (state-machine aware)
+            $sql = rtrim(trim($sql), "; \t\n\r");
             $onDup = $this->extractOnDuplicate($sql);
             $sql = $this->stripOnDuplicate($sql);
 
-            // 3. Statement modifiers between INSERT and the table name.
-            //    IGNORE carries semantics: rows colliding with a unique key
-            //    are skipped instead of failing. Core uses it for option
-            //    locks (WP_Upgrader::create_lock, taxonomy/comment locks).
             $ignore = false;
             $sql = preg_replace_callback(
                 '/^INSERT\s+((?:(?:LOW_PRIORITY|HIGH_PRIORITY|DELAYED|IGNORE)\s+)+)/i',
                 function (array $m) use (&$ignore): string {
-                    if (stripos($m[1], 'IGNORE') !== false) $ignore = true;
+                    if (stripos($m[1], 'IGNORE') !== false) {
+                        $ignore = true;
+                    }
                     return 'INSERT ';
                 },
                 $sql
             ) ?? $sql;
 
-            // 4. Extract table name
-            if (!preg_match('/INSERT\s+(?:INTO\s+)?[`]?([a-zA-Z0-9_]+)[`]?\s*\(/i', $sql, $m)) {
+            if (!preg_match('/INSERT\s+(?:INTO\s+)?[`]?([a-zA-Z0-9_]+)[`]?\s*/i', $sql, $m, PREG_OFFSET_CAPTURE)) {
                 return null;
             }
-            $table = $m[1];
-
-            // 4. Locate the columns block (first parenthesised group)
-            $pos = strpos($sql, '(');
-            if ($pos === false) {
-                return null;
+            $table = $m[1][0];
+            $rest = ltrim(substr($sql, $m[0][1] + strlen($m[0][0])));
+            $columns = [];
+            if ($rest !== '' && $rest[0] === '(') {
+                $columnsRaw = $this->extractParenGroup($rest, 0);
+                if ($columnsRaw === null) {
+                    return null;
+                }
+                $columns = array_map(
+                    fn(string $c): string => trim($c, " `\t\n\r\0\x0B"),
+                    explode(',', $columnsRaw['content'])
+                );
+                if ($columns === [] || in_array('', $columns, true)) {
+                    return null;
+                }
+                $rest = ltrim(substr($rest, $columnsRaw['endPos'] + 1));
             }
-            $columnsRaw = $this->extractParenGroup($sql, $pos);
-            if ($columnsRaw === null) {
-                return null;
-            }
-            $columns = array_map(
-                fn(string $c): string => trim($c, " `\t\n\r\0\x0B"),
-                explode(',', $columnsRaw['content'])
-            );
-
-            // 5. Advance past VALUES keyword
-            $rest = ltrim(substr($sql, $columnsRaw['endPos'] + 1));
             if (!preg_match('/^VALUES\s*/i', $rest, $vm)) {
                 return null;
             }
             $rest = substr($rest, strlen($vm[0]));
 
-            // 6. Extract every (...) value group
             $rows = [];
             while (($rest = ltrim($rest)) !== '' && $rest[0] === '(') {
                 $group = $this->extractParenGroup($rest, 0);
                 if ($group === null) {
-                    break;
+                    return null;
                 }
                 $rows[] = $this->splitValues($group['content']);
                 $rest = ltrim(substr($rest, $group['endPos'] + 1));
-                if (isset($rest[0]) && $rest[0] === ',') {
-                    $rest = substr($rest, 1);
+                if ($rest === '') {
+                    break;
+                }
+                if ($rest[0] !== ',') {
+                    return null;
+                }
+                $rest = ltrim(substr($rest, 1));
+                if ($rest === '') {
+                    return null;
                 }
             }
-
-            if (empty($rows)) {
+            if ($rows === [] || $rest !== '') {
                 return null;
             }
 
@@ -2932,10 +3199,10 @@ namespace HtmlDatabase\Parser {
             return $values;
         }
 
-        private function cleanValue(string $v): string
+        private function cleanValue(string $v): mixed
         {
             $v = trim($v);
-            if (strcasecmp($v, 'NULL') === 0) return '';
+            if (strcasecmp($v, 'NULL') === 0) return null;
             if (preg_match('/^(NOW|CURRENT_TIMESTAMP|CURRENT_DATE|CURDATE)\s*(\(\s*\))?$/i', $v)) {
                 return gmdate('Y-m-d H:i:s');
             }
@@ -2975,7 +3242,7 @@ namespace HtmlDatabase\Parser {
                     if ($clause === '') return null;
                     $pairs = [];
                     foreach ($this->splitAssignments($clause) as $assign) {
-                        if (preg_match('/^([a-zA-Z0-9_]+)\s*=\s*(.*)$/s', trim($assign), $m)) {
+                        if (preg_match('/^`?([a-zA-Z0-9_]+)`?\s*=\s*(.*)$/s', trim($assign), $m)) {
                             $pairs[$m[1]] = trim($m[2]);
                         }
                     }
@@ -3055,7 +3322,7 @@ namespace HtmlDatabase\Parser {
         {
             $parsed = $this->parseSql($sql);
             if ($parsed === null) {
-                return [];
+                throw new \RuntimeException('HtmlDB: unsupported SELECT statement');
             }
 
             return $this->queryShardedStorage($parsed);
@@ -3303,17 +3570,68 @@ namespace HtmlDatabase\Parser {
                 $rawCols = trim(substr($sql, $listStart, $sfk[0][1] - $listStart));
                 $rawCols = preg_replace('/^\s*DISTINCT\s+/i', '', $rawCols);
             }
-            if ($rawCols === '') $rawCols = '*';
-            $columns = [];
-            foreach (array_map('trim', explode(',', $rawCols)) as $c) {
-                if ($c === '') continue;
-                if (preg_match('/\bAS\s+([a-zA-Z0-9_]+)$/i', $c, $am)) {
-                    $columns[] = $am[1];
-                } elseif (preg_match('/^[a-zA-Z0-9_*]+$/', $c)) {
-                    $columns[] = $c;
-                }
+            if ($rawCols === '') {
+                $rawCols = '*';
             }
-            if (empty($columns)) $columns = ['*'];
+            $columns = [];
+            $projections = [];
+            $unsupportedSelect = false;
+            foreach (array_map('trim', explode(',', $rawCols)) as $c) {
+                if ($c === '') {
+                    continue;
+                }
+                $literalAlias = null;
+                $literalValue = null;
+                if (preg_match('/^(.+?)\s+AS\s+([a-zA-Z_][a-zA-Z0-9_]*)$/i', $c, $lm)) {
+                    $literalValue = decodeSqlLiteral(trim($lm[1]));
+                    if ($literalValue === null && is_numeric(trim($lm[1]))) {
+                        $literalValue = trim($lm[1]);
+                    }
+                    if ($literalValue !== null) {
+                        $literalAlias = $lm[2];
+                    }
+                } elseif (is_numeric($c) || decodeSqlLiteral($c) !== null) {
+                    $literalAlias = $c;
+                    $literalValue = is_numeric($c) ? $c : decodeSqlLiteral($c);
+                }
+                if ($literalAlias !== null && $literalValue !== null) {
+                    $columns[] = $literalAlias;
+                    $projections[] = ['alias' => $literalAlias, 'source' => '__literal__', 'value' => $literalValue];
+                    continue;
+                }
+                if (preg_match('/^([a-zA-Z_][a-zA-Z0-9_]*|\*)(?:\s+AS\s+([a-zA-Z_][a-zA-Z0-9_]*))?$/i', $c, $sm)) {
+                    $source = $sm[1];
+                    $alias = $sm[2] ?? $source;
+                    $columns[] = $alias;
+                    $projections[] = ['alias' => $alias, 'source' => $source];
+                    continue;
+                }
+                if (preg_match('/^(YEAR|MONTH|DAY|HOUR|MINUTE|SECOND|WEEK|QUARTER)\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\)(?:\s+AS\s+([a-zA-Z_][a-zA-Z0-9_]*))?$/i', $c, $dm)) {
+                    $alias = $dm[3] ?? $dm[0];
+                    $columns[] = $alias;
+                    $projections[] = [
+                        'alias' => $alias,
+                        'source' => '__date__',
+                        'fn' => strtoupper($dm[1]),
+                        'column' => $dm[2],
+                    ];
+                    continue;
+                }
+                if (preg_match('/\b(COUNT|MAX|MIN|SUM|AVG)\s*\(/i', $c)) {
+                    if (preg_match('/\bAS\s+([a-zA-Z_][a-zA-Z0-9_]*)$/i', $c, $am)) {
+                        $columns[] = $am[1];
+                        $projections[] = ['alias' => $am[1], 'source' => $am[1]];
+                    }
+                    continue;
+                }
+                $unsupportedSelect = true;
+            }
+            if ($unsupportedSelect) {
+                return null;
+            }
+            if (empty($columns)) {
+                $columns = ['*'];
+            }
 
             // Aggregates (per-group when GROUP BY is present, else global)
             $aggregates = [];
@@ -3356,9 +3674,10 @@ namespace HtmlDatabase\Parser {
             if ($groupClause !== null) {
                 foreach (explode(',', $groupClause) as $g) {
                     $g = trim($g);
-                    if (preg_match('/^[a-zA-Z0-9_]+$/', $g)) {
-                        $groupBy[] = $g;
+                    if (!preg_match('/^[a-zA-Z0-9_]+$/', $g)) {
+                        return null;
                     }
+                    $groupBy[] = $g;
                 }
             }
 
@@ -3369,10 +3688,15 @@ namespace HtmlDatabase\Parser {
             if ($havingClause !== null) {
                 foreach (splitAndRespectingBetween($havingClause) as $hp) {
                     $hp = trim($hp);
-                    if (preg_match('/^([a-zA-Z0-9_]+)\s*(>=|<=|!=|<>|>|<|=)\s*(-?\d+(?:\.\d+)?|\'[^\']*\'|"[^"]*")$/s', $hp, $hcm)) {
-                        $having[] = ['col' => $hcm[1], 'op' => $hcm[2], 'val' => trim($hcm[3], "'\"")];
+                    if (!preg_match('/^([a-zA-Z0-9_]+)\s*(>=|<=|!=|<>|>|<|=)\s*(-?\d+(?:\.\d+)?|\'[^\']*\'|"[^"]*")$/s', $hp, $hcm)) {
+                        return null;
                     }
+                    $having[] = ['col' => $hcm[1], 'op' => $hcm[2], 'val' => trim($hcm[3], "'\"")];
                 }
+            }
+
+            if ($having !== [] && $groupBy === []) {
+                return null;
             }
 
             // LIMIT (searched on the masked twin: a literal like '%LIMIT 5%'
@@ -3396,9 +3720,18 @@ namespace HtmlDatabase\Parser {
             if ($orderClause !== null) {
                 foreach (explode(',', $orderClause) as $term) {
                     $term = trim($term);
-                    if (preg_match('/^([a-zA-Z0-9_]+)(?:\s+(ASC|DESC))?$/i', $term, $tm)) {
-                        $orderBy[] = ['col' => $tm[1], 'dir' => strtoupper($tm[2] ?? 'ASC')];
+                    if (preg_match('/^([a-zA-Z_][a-zA-Z0-9_]*)\s+LIKE\s+([\'"])(.*?)\2(?:\s+(ASC|DESC))?$/is', $term, $tm)) {
+                        $orderBy[] = [
+                            'col' => $tm[1],
+                            'like' => $tm[3],
+                            'dir' => strtoupper($tm[4] ?? 'ASC'),
+                        ];
+                        continue;
                     }
+                    if (!preg_match('/^([a-zA-Z0-9_]+)(?:\s+(ASC|DESC))?$/i', $term, $tm)) {
+                        return null;
+                    }
+                    $orderBy[] = ['col' => $tm[1], 'dir' => strtoupper($tm[2] ?? 'ASC')];
                 }
             }
 
@@ -3410,11 +3743,14 @@ namespace HtmlDatabase\Parser {
             $comparisons      = []; // [ ['col'=>..,'op'=>..,'val'=>..], ... ]
             $likeConditions   = [];
             $notLikeConditions = [];
+            $regexpConditions = [];
+            $notRegexpConditions = [];
             $nullConditions   = [];
             $notNullConditions = [];
             $betweenConditions = []; // [ ['col'=>..,'not'=>bool,'low'=>..,'high'=>..], ... ]
             $funcConditions   = []; // [ ['fn'=>YEAR,'col'=>..,'op'=>'=','val'=>N], ... ]
             $orGroups         = []; // list of disjunctions: [ [cond, cond...], ... ]
+            $unsupportedWhere = false;
 
             if ($rawWhere !== null) {
                 // Parenthesis-aware AND splitter: only split on AND at depth 0
@@ -3483,7 +3819,11 @@ namespace HtmlDatabase\Parser {
                             } elseif (preg_match('/^([a-zA-Z0-9_]+)\s+LIKE\s+[\'"](.*?)[\'"]$/is', $op, $om)) {
                                 $orConds[] = ['like', $om[1], $om[2]];
                                 $valid = false;
-                            } else { $valid = false; break; }
+                            } else {
+                                $valid = false;
+                                $unsupportedWhere = true;
+                                break;
+                            }
                         }
                         if ($valid && $orCol !== null && !empty($orVals)) {
                             $inConditions[$orCol] = $orVals;
@@ -3508,6 +3848,19 @@ namespace HtmlDatabase\Parser {
                         continue;
                     }
 
+                    if (preg_match('/^([a-zA-Z_][a-zA-Z0-9_]*)\s+(NOT\s+)?REGEXP\s+(.+)$/i', $part, $rm)) {
+                        $pattern = decodeSqlLiteral(trim($rm[3]));
+                        if ($pattern === null || !isValidSqlRegex($pattern)) {
+                            return null;
+                        }
+                        if ($rm[2] !== '') {
+                            $notRegexpConditions[$rm[1]] = $pattern;
+                        } else {
+                            $regexpConditions[$rm[1]] = $pattern;
+                        }
+                        continue;
+                    }
+
                     // col NOT LIKE 'pattern'
                     if (preg_match('/^([a-zA-Z0-9_]+)\s+NOT\s+LIKE\s+[\'"](.*?)[\'"]$/is', $part, $nlk)) {
                         $notLikeConditions[$nlk[1]] = $nlk[2];
@@ -3523,7 +3876,9 @@ namespace HtmlDatabase\Parser {
                     // col NOT IN ('a','b') or col NOT IN (1,2,3)
                     if (preg_match('/^([a-zA-Z0-9_]+)\s+NOT\s+IN\s*\((.+)\)$/i', $part, $nim)) {
                         $vals = parseInValues($nim[2]);
-                        if (!empty($vals)) {
+                        if (empty($vals)) {
+                            $unsupportedWhere = true;
+                        } else {
                             $notInConditions[$nim[1]] = $vals;
                         }
                         continue;
@@ -3532,7 +3887,9 @@ namespace HtmlDatabase\Parser {
                     // col IN ('a','b') or col IN (1,2,3)
                     if (preg_match('/^([a-zA-Z0-9_]+)\s+IN\s*\((.+)\)$/i', $part, $inm)) {
                         $vals = parseInValues($inm[2]);
-                        if (!empty($vals)) {
+                        if (empty($vals)) {
+                            $unsupportedWhere = true;
+                        } else {
                             $inConditions[$inm[1]] = $vals;
                         }
                         continue;
@@ -3548,6 +3905,17 @@ namespace HtmlDatabase\Parser {
                     if (preg_match('/^([a-zA-Z0-9_]+)\s*(?:!=|<>)\s*(-?\d+(?:\.\d+)?)$/s', $part, $neq)) {
                         $notConditions[$neq[1]] = array_merge($notConditions[$neq[1]] ?? [], [$neq[2]]);
                         continue;
+                    }
+
+                    if (preg_match('/^([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(.+)$/s', $part, $eq)) {
+                        $literalValue = decodeSqlLiteral($eq[2]);
+                        if ($literalValue !== null) {
+                            $conditions[$eq[1]] = $literalValue;
+                            continue;
+                        }
+                        if (isset($eq[2][0]) && ($eq[2][0] === "'" || $eq[2][0] === '"')) {
+                            return null;
+                        }
                     }
 
                     // col = 'value'
@@ -3584,11 +3952,16 @@ namespace HtmlDatabase\Parser {
                         $comparisons[] = ['col' => $cmp[1], 'op' => $cmp[2], 'val' => $cmp[3]];
                         continue;
                     }
+                    $unsupportedWhere = true;
                 }
+            }
+            if ($unsupportedWhere) {
+                return null;
             }
 
             return [
                 'columns'           => $columns,
+                'projections'       => $projections,
                 'table'             => $table,
                 'conditions'        => $conditions,
                 'inConditions'      => $inConditions,
@@ -3597,6 +3970,8 @@ namespace HtmlDatabase\Parser {
                 'comparisons'       => $comparisons,
                 'likeConditions'    => $likeConditions,
                 'notLikeConditions' => $notLikeConditions,
+                'regexpConditions'  => $regexpConditions,
+                'notRegexpConditions' => $notRegexpConditions,
                 'nullConditions'    => $nullConditions,
                 'notNullConditions' => $notNullConditions,
                 'betweenConditions' => $betweenConditions,
@@ -3625,11 +4000,12 @@ namespace HtmlDatabase\Parser {
         private function contradictionQuery(array $columns, string $table, ?string $rawWhere, bool $calcFoundRows): array
         {
             return [
-                'columns' => $columns, 'table' => $table,
+                'columns' => $columns, 'projections' => [], 'table' => $table,
                 'conditions' => ['__contradiction__' => '__never__'],
                 'inConditions' => [], 'notConditions' => [],
                 'notInConditions' => [], 'comparisons' => [],
                 'likeConditions' => [], 'notLikeConditions' => [],
+                'regexpConditions' => [], 'notRegexpConditions' => [],
                 'nullConditions' => [], 'notNullConditions' => [],
                 'funcConditions' => [],
                 'orGroups' => [], 'joins' => [], 'joinFilters' => [],
@@ -3795,8 +4171,8 @@ namespace HtmlDatabase\Parser {
 
                 // Equality conditions
                 foreach ($parsed['conditions'] as $col => $expected) {
-                    if (($data[$col] ?? null) !== $expected
-                        && (string)($data[$col] ?? '') !== (string)$expected) {
+                    if (!array_key_exists($col, $data) || $data[$col] === null
+                        || (string) $data[$col] !== (string) $expected) {
                         $match = false;
                         break;
                     }
@@ -3919,7 +4295,7 @@ namespace HtmlDatabase\Parser {
                 if ($match) {
                     foreach ($parsed['likeConditions'] as $col => $pattern) {
                         $val = (string)($data[$col] ?? '');
-                        if (!preg_match('/^' . likeToRegex($pattern) . '$/is', $val)) {
+                        if (!preg_match('/^' . likeToRegex($pattern) . '$/isu', $val)) {
                             $match = false;
                             break;
                         }
@@ -3930,7 +4306,28 @@ namespace HtmlDatabase\Parser {
                 if ($match) {
                     foreach ($parsed['notLikeConditions'] as $col => $pattern) {
                         $val = (string)($data[$col] ?? '');
-                        if (preg_match('/^' . likeToRegex($pattern) . '$/is', $val)) {
+                        if (preg_match('/^' . likeToRegex($pattern) . '$/isu', $val)) {
+                            $match = false;
+                            break;
+                        }
+                    }
+                }
+
+                if ($match) {
+                    foreach ($parsed['regexpConditions'] ?? [] as $col => $pattern) {
+                        $val = (string) ($data[$col] ?? '');
+                        if (!isValidSqlRegex($pattern)
+                            || !preg_match(sqlRegexPattern($pattern), $val)) {
+                            $match = false;
+                            break;
+                        }
+                    }
+                }
+                if ($match) {
+                    foreach ($parsed['notRegexpConditions'] ?? [] as $col => $pattern) {
+                        $val = (string) ($data[$col] ?? '');
+                        if (!isValidSqlRegex($pattern)
+                            || preg_match(sqlRegexPattern($pattern), $val)) {
                             $match = false;
                             break;
                         }
@@ -3940,7 +4337,7 @@ namespace HtmlDatabase\Parser {
                 // IS NULL conditions
                 if ($match) {
                     foreach ($parsed['nullConditions'] as $col) {
-                        if (isset($data[$col]) && $data[$col] !== '' && $data[$col] !== null) {
+                        if (array_key_exists($col, $data) && $data[$col] !== null) {
                             $match = false;
                             break;
                         }
@@ -3950,7 +4347,7 @@ namespace HtmlDatabase\Parser {
                 // IS NOT NULL conditions
                 if ($match) {
                     foreach ($parsed['notNullConditions'] as $col) {
-                        if (!isset($data[$col]) || $data[$col] === '' || $data[$col] === null) {
+                        if (!array_key_exists($col, $data) || $data[$col] === null) {
                             $match = false;
                             break;
                         }
@@ -3966,10 +4363,10 @@ namespace HtmlDatabase\Parser {
                                 if ((string)($data[$cond[1]] ?? '') === (string)$cond[2]) { $any = true; break; }
                             } elseif ($cond[0] === 'like') {
                                 $val = (string)($data[$cond[1]] ?? '');
-                                if (preg_match('/^' . likeToRegex($cond[2]) . '$/is', $val)) { $any = true; break; }
+                                if (preg_match('/^' . likeToRegex($cond[2]) . '$/isu', $val)) { $any = true; break; }
                             } elseif ($cond[0] === 'not_like') {
                                 $val = (string)($data[$cond[1]] ?? '');
-                                if (!preg_match('/^' . likeToRegex($cond[2]) . '$/is', $val)) { $any = true; break; }
+                                if (!preg_match('/^' . likeToRegex($cond[2]) . '$/isu', $val)) { $any = true; break; }
                             } elseif ($cond[0] === 'cmp') {
                                 $val = $data[$cond[1]] ?? '';
                                 $cv  = $cond[3];
@@ -4042,11 +4439,27 @@ namespace HtmlDatabase\Parser {
             // ORDER BY (multi-column)
             if (!empty($parsed['orderBy']) && !empty($filtered)) {
                 $orderSpec = $parsed['orderBy'];
-                usort($filtered, function ($a, $b) use ($orderSpec) {
+                $projectionMap = $parsed['projections'] ?? [];
+                usort($filtered, function ($a, $b) use ($orderSpec, $projectionMap) {
                     foreach ($orderSpec as $term) {
                         $col = $term['col'];
-                        $av  = $a[$col] ?? '';
-                        $bv  = $b[$col] ?? '';
+                        $projection = null;
+                        foreach ($projectionMap as $candidate) {
+                            if ($candidate['alias'] === $col) {
+                                $projection = $candidate;
+                                break;
+                            }
+                        }
+                        if ($projection !== null) {
+                            $av = $this->projectionValue($a, $projection)[$col] ?? '';
+                            $bv = $this->projectionValue($b, $projection)[$col] ?? '';
+                        } elseif (isset($term['like'])) {
+                            $av = preg_match('/^' . likeToRegex($term['like']) . '$/isu', (string) ($a[$col] ?? '')) ? 1 : 0;
+                            $bv = preg_match('/^' . likeToRegex($term['like']) . '$/isu', (string) ($b[$col] ?? '')) ? 1 : 0;
+                        } else {
+                            $av = $a[$col] ?? '';
+                            $bv = $b[$col] ?? '';
+                        }
                         if (is_numeric($av) && is_numeric($bv)) {
                             $cmp = (float)$av <=> (float)$bv;
                         } else {
@@ -4071,19 +4484,36 @@ namespace HtmlDatabase\Parser {
                 foreach ($parsed['aggregates'] as $ag) {
                     $aggRow[$ag['alias']] = $this->computeAggregate($ag, $filtered);
                 }
-                return [(object) $aggRow];
+                $aggregateResults = [(object) $aggRow];
+                if ($parsed['offset'] > 0 || $parsed['limit'] !== null) {
+                    $aggregateResults = array_slice(
+                        $aggregateResults,
+                        $parsed['offset'],
+                        $parsed['limit'] ?? count($aggregateResults)
+                    );
+                }
+                return $aggregateResults;
             }
 
             // DISTINCT over projected columns (grouped rows are unique already)
             if (!empty($parsed['distinct']) && empty($parsed['groupBy'])) {
-                $star     = in_array('*', $parsed['columns'], true);
+                $star = in_array('*', $parsed['columns'], true);
+                $projectionMap = $parsed['projections'] ?? [];
                 $seenKeys = [];
-                $unique   = [];
+                $unique = [];
                 foreach ($filtered as $data) {
                     $parts = [];
-                    foreach ($data as $col => $val) {
-                        if ($star || in_array($col, $parsed['columns'], true)) {
-                            $parts[] = (string) $val;
+                    if ($projectionMap !== []) {
+                        foreach ($projectionMap as $projection) {
+                            foreach ($this->projectionValue($data, $projection) as $value) {
+                                $parts[] = serialize($value);
+                            }
+                        }
+                    } else {
+                        foreach ($data as $col => $val) {
+                            if ($star || in_array($col, $parsed['columns'], true)) {
+                                $parts[] = serialize($val);
+                            }
                         }
                     }
                     $key = implode("\x1F", $parts);
@@ -4117,11 +4547,18 @@ namespace HtmlDatabase\Parser {
                 }
             }
             $results = [];
+            $projectionMap = $parsed['projections'] ?? [];
             foreach ($filtered as $data) {
                 $projected = [];
-                foreach ($data as $col => $val) {
-                    if ($star || in_array($col, $parsed['columns'], true)) {
-                        $projected[$col] = $val;
+                if ($projectionMap !== []) {
+                    foreach ($projectionMap as $projection) {
+                        $projected = array_merge($projected, $this->projectionValue($data, $projection));
+                    }
+                } else {
+                    foreach ($data as $col => $val) {
+                        if ($star || in_array($col, $parsed['columns'], true)) {
+                            $projected[$col] = $val;
+                        }
                     }
                 }
                 if ($star) {
@@ -4154,8 +4591,8 @@ namespace HtmlDatabase\Parser {
                 case 'ne':      return $val !== (string)$jf['vals'][0];
                 case 'in':      return in_array($val, array_map('strval', $jf['vals']), true);
                 case 'not_in':  return !in_array($val, array_map('strval', $jf['vals']), true);
-                case 'like':    return (bool)preg_match('/^' . likeToRegex($jf['vals'][0]) . '$/is', $val);
-                case 'not_like': return !preg_match('/^' . likeToRegex($jf['vals'][0]) . '$/is', $val);
+                case 'like':    return (bool)preg_match('/^' . likeToRegex($jf['vals'][0]) . '$/isu', $val);
+                case 'not_like': return !preg_match('/^' . likeToRegex($jf['vals'][0]) . '$/isu', $val);
                 case '>': case '>=': case '<': case '<=':
                     $c = $jf['vals'][0];
                     if (is_numeric($val) && is_numeric($c)) { $v = (float)$val; $cc = (float)$c; }
@@ -4168,6 +4605,44 @@ namespace HtmlDatabase\Parser {
                     };
             }
             return true;
+        }
+
+        private function extractDatePart(mixed $value, string $function): string
+        {
+            if ($value === null || $value === '') {
+                return '0';
+            }
+            $timestamp = strtotime((string) $value);
+            if ($timestamp === false) {
+                return '0';
+            }
+            return match ($function) {
+                'YEAR' => date('Y', $timestamp),
+                'MONTH' => (string) (int) date('n', $timestamp),
+                'DAY' => (string) (int) date('j', $timestamp),
+                'HOUR' => (string) (int) date('G', $timestamp),
+                'MINUTE' => (string) (int) date('i', $timestamp),
+                'SECOND' => (string) (int) date('s', $timestamp),
+                'WEEK' => (string) (int) date('W', $timestamp),
+                'QUARTER' => (string) (int) ceil(((int) date('n', $timestamp)) / 3),
+                default => '0',
+            };
+        }
+
+        private function projectionValue(array $data, array $projection): array
+        {
+            $alias = $projection['alias'];
+            $source = $projection['source'];
+            if ($source === '__literal__') {
+                return [$alias => $projection['value']];
+            }
+            if ($source === '__date__') {
+                return [$alias => $this->extractDatePart($data[$projection['column']] ?? null, $projection['fn'])];
+            }
+            if ($source === '*') {
+                return $data;
+            }
+            return [$alias => array_key_exists($source, $data) ? $data[$source] : ''];
         }
 
         /**
@@ -4184,7 +4659,7 @@ namespace HtmlDatabase\Parser {
                 $seen = [];
                 foreach ($rows as $r) {
                     $v = $r[$ag['col']] ?? null;
-                    if ($v === null || $v === '') continue;
+                    if ($v === null) continue;
                     if ($ag['distinct']) {
                         $k = (string)$v;
                         if (isset($seen[$k])) continue;
@@ -4198,7 +4673,7 @@ namespace HtmlDatabase\Parser {
             $vals = [];
             foreach ($rows as $r) {
                 $v = $r[$ag['col']] ?? null;
-                if ($v === null || $v === '') continue;
+                if ($v === null) continue;
                 $vals[] = $v;
             }
             if (empty($vals)) return '';
@@ -4277,8 +4752,8 @@ namespace HtmlDatabase\Parser {
             $setValues  = $this->parseAssignments($setClause);
             $conditions = $this->parseWhereEquality($whereClause);
 
-            if ($conditions === null) {
-                return null; // unsupported WHERE syntax: refuse, do not guess
+            if ($setValues === null || $setValues === [] || $conditions === null) {
+                return null;
             }
             return ['table' => $table, 'set' => $setValues, 'conditions' => $conditions];
         }
@@ -4309,96 +4784,160 @@ namespace HtmlDatabase\Parser {
             return ['table' => $table, 'conditions' => $conditions];
         }
 
-        private function parseAssignments(string $clause): array
+        private function parseAssignments(string $clause): ?array
         {
             $pairs = [];
-            $buf   = '';
+            $buf = '';
             $inStr = false;
-            $esc   = false;
-            $len   = strlen($clause);
+            $quote = '';
+            $esc = false;
+            $depth = 0;
+            $len = strlen($clause);
 
             for ($i = 0; $i < $len; $i++) {
                 $ch = $clause[$i];
-                if ($esc) { $buf .= $ch; $esc = false; continue; }
-                if ($ch === '\\') { $esc = true; $buf .= $ch; continue; }
-                if ($ch === "'") { $inStr = !$inStr; $buf .= $ch; continue; }
-                if ($ch === ',' && !$inStr) { $this->addAssignment($buf, $pairs); $buf = ''; continue; }
+                if ($esc) {
+                    $buf .= $ch;
+                    $esc = false;
+                    continue;
+                }
+                if ($ch === '\\') {
+                    $esc = true;
+                    $buf .= $ch;
+                    continue;
+                }
+                if ($ch === "'" || $ch === '"') {
+                    if ($inStr && $ch === $quote) {
+                        if (($clause[$i + 1] ?? '') === $quote) {
+                            $buf .= $ch . $ch;
+                            $i++;
+                            continue;
+                        }
+                        $inStr = false;
+                    } elseif (!$inStr) {
+                        $inStr = true;
+                        $quote = $ch;
+                    }
+                    $buf .= $ch;
+                    continue;
+                }
+                if (!$inStr) {
+                    if ($ch === '(') {
+                        $depth++;
+                    } elseif ($ch === ')') {
+                        $depth--;
+                        if ($depth < 0) {
+                            return null;
+                        }
+                    } elseif ($ch === ',' && $depth === 0) {
+                        if (!$this->addAssignment($buf, $pairs)) {
+                            return null;
+                        }
+                        $buf = '';
+                        continue;
+                    }
+                }
                 $buf .= $ch;
             }
-            $this->addAssignment($buf, $pairs);
+            if ($inStr || $esc || $depth !== 0) {
+                return null;
+            }
+            if (!$this->addAssignment($buf, $pairs)) {
+                return null;
+            }
             return $pairs;
         }
 
-        private function addAssignment(string $expr, array &$pairs): void
+        private function addAssignment(string $expr, array &$pairs): bool
         {
             $expr = trim($expr);
-            if ($expr === '') return;
+            if ($expr === '' || !preg_match('/^([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(.+)$/s', $expr, $m)) {
+                return false;
+            }
+            $col = $m[1];
+            $rhs = trim($m[2]);
 
-            // col = 'value'
-            if (preg_match('/^([a-zA-Z0-9_]+)\s*=\s*[\'"](.*)[\'"]$/s', $expr, $m)) {
-                $pairs[$m[1]] = stripslashes($m[2]);
-                return;
+            $literalValue = decodeSqlLiteral($rhs);
+            if ($literalValue !== null) {
+                $pairs[$col] = $literalValue;
+                return true;
+            }
+            if (strcasecmp($rhs, 'NULL') === 0) {
+                $pairs[$col] = null;
+                return true;
             }
 
-            $rhs = null;
-            if (preg_match('/^([a-zA-Z0-9_]+)\s*=\s*(.+)$/s', $expr, $m)) {
-                $col = $m[1];
-                $rhs = trim($m[2]);
-            }
-            if ($rhs === null) return;
-
-            // NULL literal
-            if (strcasecmp($rhs, 'NULL') === 0) { $pairs[$col] = ''; return; }
-
-            // CASE WHEN col='v' THEN r WHEN ... [ELSE e] END - resolved per
-            // row at write time (wp_update_term_count_now / comment counts).
             if (preg_match('/^CASE\b(.*)\bEND$/is', $rhs, $cm)) {
                 $cases = [];
-                $else  = null;
-                $body  = $cm[1];
-                // Split leading ELSE off the tail
+                $else = null;
+                $body = $cm[1];
                 if (preg_match('/\bELSE\b(.*)$/is', $body, $em)) {
-                    $else = trim($em[1]);
+                    $elseRaw = trim($em[1]);
                     $body = trim(substr($body, 0, strlen($body) - strlen($em[0])));
+                    if (preg_match('/^[a-zA-Z_][a-zA-Z0-9_]*$/', $elseRaw)) {
+                        $else = ['__column__' => $elseRaw];
+                    } elseif (preg_match('/^([\'"])(.*)\1$/s', $elseRaw, $eq)) {
+                        $quote = $eq[1];
+                        $else = stripslashes(str_replace($quote . $quote, $quote, $eq[2]));
+                    } elseif (is_numeric($elseRaw)) {
+                        $else = $elseRaw;
+                    } else {
+                        return false;
+                    }
                 }
-                if (preg_match_all('/WHEN\s+([a-zA-Z0-9_]+)\s*=\s*(\'[^\']*\'|"[^"]*"|-?\d+(?:\.\d+)?)\s+THEN\s+(\'[^\']*\'|"[^"]*"|-?\d+(?:\.\d+)?)/is', $body, $wm, PREG_SET_ORDER)) {
+                if (preg_match_all('/WHEN\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(\'[^\']*\'|"[^"]*"|-?\d+(?:\.\d+)?)\s+THEN\s+(\'[^\']*\'|"[^"]*"|-?\d+(?:\.\d+)?)/is', $body, $wm, PREG_SET_ORDER)) {
                     foreach ($wm as $w) {
                         $cases[] = [
-                            'col'  => $w[1],
-                            'val'  => trim($w[2], "'\""),
+                            'col' => $w[1],
+                            'val' => trim($w[2], "'\""),
                             'then' => trim($w[3], "'\""),
                         ];
                     }
                 }
-                if (!empty($cases)) {
-                    $pairs[$col] = ['__case__' => ['cases' => $cases, 'else' => $else !== null ? trim($else, "'\"") : null]];
-                    return;
+                if ($cases === []) {
+                    return false;
                 }
+                $pairs[$col] = ['__case__' => ['cases' => $cases, 'else' => $else]];
+                return true;
+            }
+            if (stripos($rhs, 'CASE') === 0) {
+                return false;
             }
 
-            // Date/time functions evaluated at write time
-            if (preg_match('/^(NOW|CURRENT_TIMESTAMP|CURRENT_TIMESTAMP\(\)|CURRENT_DATE|CURDATE)\b\(*$/i', $rhs)) {
+            if (preg_match('/^(?:NOW|CURRENT_TIMESTAMP)(?:\(\))?$/i', $rhs)
+                || preg_match('/^(?:CURRENT_DATE|CURDATE)$/i', $rhs)) {
                 $pairs[$col] = gmdate('Y-m-d H:i:s');
-                return;
+                return true;
             }
             if (preg_match('/^UNIX_TIMESTAMP\(\s*\)$/i', $rhs)) {
                 $pairs[$col] = (string) time();
-                return;
+                return true;
             }
 
-            // Arithmetic on the existing column: col = col + N | col - N
-            if (preg_match('/^([a-zA-Z0-9_]+)\s*([+\-])\s*(\d+(?:\.\d+)?)$/', $rhs, $am)
+            if (preg_match('/^([a-zA-Z_][a-zA-Z0-9_]*)\s*([+\-])\s*(-?\d+(?:\.\d+)?)$/', $rhs, $am)
                 && $am[1] === $col) {
                 $delta = (float) $am[3] * ($am[2] === '-' ? -1 : 1);
                 $pairs[$col] = ['__delta__' => $delta];
+                return true;
+            }
+            if (is_numeric($rhs)) {
+                $pairs[$col] = $rhs;
+                return true;
+            }
+            return false;
+        }
+
+        private function addCondition(array &$conditions, string $col, mixed $condition): void
+        {
+            if (!array_key_exists($col, $conditions)) {
+                $conditions[$col] = $condition;
                 return;
             }
-
-            // Bare number
-            if (is_numeric($rhs)) { $pairs[$col] = $rhs; return; }
-
-            // Anything else: store as-is (best effort)
-            $pairs[$col] = stripslashes($rhs);
+            if (is_array($conditions[$col]) && array_key_exists(ConditionSentinel::AND, $conditions[$col])) {
+                $conditions[$col][ConditionSentinel::AND][] = $condition;
+                return;
+            }
+            $conditions[$col] = [ConditionSentinel::AND => [$conditions[$col], $condition]];
         }
 
         /**
@@ -4413,101 +4952,102 @@ namespace HtmlDatabase\Parser {
         private function parseWhereEquality(string $clause): ?array
         {
             $conditions = [];
-            if (trim($clause) === '') return $conditions;
+            if (trim($clause) === '') {
+                return $conditions;
+            }
 
             $clause = stripTablePrefixes($clause);
-
             $parts = splitAndRespectingBetween($clause);
             foreach ($parts as $part) {
                 $part = trim($part);
-                if ($part === '') continue;
-
-                // Disjunctions are not representable as AND-ed equality
-                // conditions: applying only part of an OR would mutate the
-                // wrong rows, so the statement is refused (audit COR-01).
+                if ($part === '') {
+                    continue;
+                }
                 if (preg_match('/\bOR\b/i', maskLiterals($part))) {
                     return null;
                 }
-
-                // Tautology "1=1" - always true, skip. Contradiction "0=1"
-                // - never true: represent as an impossible IN so the row
-                // set is empty instead of silently unfiltered.
                 if (preg_match('/^(\d+)\s*=\s*(\d+)$/', $part, $taut)) {
                     if ($taut[1] !== $taut[2]) {
                         $conditions['__impossible__'] = [ConditionSentinel::IN => ['\x00never\x00']];
                     }
                     continue;
                 }
-
-                // col IS NULL / IS NOT NULL (empty-string emulation, COR-12)
                 if (preg_match('/^([a-zA-Z0-9_]+)\s+IS\s+NOT\s+NULL$/i', $part, $m)) {
-                    $conditions[$m[1]] = [ConditionSentinel::NEQ => ['']];
+                    $this->addCondition($conditions, $m[1], [ConditionSentinel::NOT_NULL => true]);
                     continue;
                 }
                 if (preg_match('/^([a-zA-Z0-9_]+)\s+IS\s+NULL$/i', $part, $m)) {
-                    $conditions[$m[1]] = ['__is_null__' => true];
+                    $this->addCondition($conditions, $m[1], ['__is_null__' => true]);
                     continue;
                 }
-
-                // col [NOT] LIKE 'pattern'
+                if (preg_match('/^([a-zA-Z_][a-zA-Z0-9_]*)\s+(NOT\s+)?REGEXP\s+(.+)$/i', $part, $m)) {
+                    $pattern = decodeSqlLiteral(trim($m[3]));
+                    if ($pattern === null || !isValidSqlRegex($pattern)) {
+                        return null;
+                    }
+                    $this->addCondition($conditions, $m[1], $m[2] !== ''
+                        ? [ConditionSentinel::NOT_REGEXP => $pattern]
+                        : [ConditionSentinel::REGEXP => $pattern]);
+                    continue;
+                }
                 if (preg_match('/^([a-zA-Z0-9_]+)\s+NOT\s+LIKE\s+[\'"](.*?)[\'"]$/is', $part, $m)) {
-                    $conditions[$m[1]] = [ConditionSentinel::NOT_LIKE => $m[2]];
+                    $this->addCondition($conditions, $m[1], [ConditionSentinel::NOT_LIKE => $m[2]]);
                     continue;
                 }
                 if (preg_match('/^([a-zA-Z0-9_]+)\s+LIKE\s+[\'"](.*?)[\'"]$/is', $part, $m)) {
-                    $conditions[$m[1]] = [ConditionSentinel::LIKE => $m[2]];
+                    $this->addCondition($conditions, $m[1], [ConditionSentinel::LIKE => $m[2]]);
                     continue;
                 }
-
-                // col [NOT] IN (...)
                 if (preg_match('/^([a-zA-Z0-9_]+)\s+NOT\s+IN\s*\((.+)\)$/i', $part, $m)) {
                     $vals = parseInValues($m[2]);
-                    if (empty($vals)) return null;
-                    $conditions[$m[1]] = [ConditionSentinel::NOT_IN => $vals];
+                    if (empty($vals)) {
+                        return null;
+                    }
+                    $this->addCondition($conditions, $m[1], [ConditionSentinel::NOT_IN => $vals]);
                     continue;
                 }
                 if (preg_match('/^([a-zA-Z0-9_]+)\s+IN\s*\((.+)\)$/i', $part, $m)) {
                     $vals = parseInValues($m[2]);
-                    if (empty($vals)) return null;
-                    $conditions[$m[1]] = [ConditionSentinel::IN => $vals];
+                    if (empty($vals)) {
+                        return null;
+                    }
+                    $this->addCondition($conditions, $m[1], [ConditionSentinel::IN => $vals]);
                     continue;
                 }
-
-                // col [NOT] BETWEEN a AND b
                 if (preg_match('/^([a-zA-Z0-9_]+)\s+(NOT\s+)?BETWEEN\s+(\'[^\']*\'|"[^"]*"|-?\d+(?:\.\d+)?)\s+AND\s+(\'[^\']*\'|"[^"]*"|-?\d+(?:\.\d+)?)$/is', $part, $m)) {
-                    $conditions[$m[1]] = [ConditionSentinel::BETWEEN => [
-                        'not'  => !empty($m[2]),
-                        'low'  => trim($m[3], "'\""),
+                    $this->addCondition($conditions, $m[1], [ConditionSentinel::BETWEEN => [
+                        'not' => !empty($m[2]),
+                        'low' => trim($m[3], "'\""),
                         'high' => trim($m[4], "'\""),
-                    ]];
+                    ]]);
                     continue;
                 }
-
-                // col != / <> value (string or numeric)
                 if (preg_match('/^([a-zA-Z0-9_]+)\s*(?:!=|<>)\s*(\'[^\']*\'|"[^"]*"|-?\d+(?:\.\d+)?)$/s', $part, $m)) {
-                    $conditions[$m[1]] = [ConditionSentinel::NEQ => [trim($m[2], "'\"")]];
+                    $this->addCondition($conditions, $m[1], [ConditionSentinel::NEQ => [trim($m[2], "'\"")]]);
                     continue;
                 }
-
-                // col > / >= / < / <= value (numeric or quoted)
                 if (preg_match('/^([a-zA-Z0-9_]+)\s*(>=|<=|>|<)\s*(\'[^\']*\'|"[^"]*"|-?\d+(?:\.\d+)?)$/s', $part, $m)) {
-                    $conditions[$m[1]] = [ConditionSentinel::CMP => [trim($m[3], "'\""), $m[2]]];
+                    $this->addCondition($conditions, $m[1], [ConditionSentinel::CMP => [trim($m[3], "'\""), $m[2]]]);
                     continue;
                 }
-
-                // col = 'value' / col = value
+                if (preg_match('/^([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(.+)$/s', $part, $m)) {
+                    $literalValue = decodeSqlLiteral($m[2]);
+                    if ($literalValue !== null) {
+                        $this->addCondition($conditions, $m[1], $literalValue);
+                        continue;
+                    }
+                    if (isset($m[2][0]) && ($m[2][0] === "'" || $m[2][0] === '"')) {
+                        return null;
+                    }
+                }
                 if (preg_match('/^([a-zA-Z0-9_]+)\s*=\s*[\'"](.*?)[\'"]$/s', $part, $m)) {
-                    $conditions[$m[1]] = $m[2];
+                    $this->addCondition($conditions, $m[1], $m[2]);
                     continue;
                 }
                 if (preg_match('/^([a-zA-Z0-9_]+)\s*=\s*(-?\d+(?:\.\d+)?)$/s', $part, $m)) {
-                    $conditions[$m[1]] = $m[2];
+                    $this->addCondition($conditions, $m[1], $m[2]);
                     continue;
                 }
-
-                // Anything else (OR groups, function calls, subquery-ish):
-                // refuse the whole statement. Silently dropping a condition
-                // would corrupt rows that do not match it.
                 return null;
             }
             return $conditions;
@@ -4622,6 +5162,13 @@ namespace {
          * error log: failed parses would otherwise persist password hashes
          * and tokens in world-readable log files (audit SEC-01).
          */
+        private function failQuery(string $message, string $sql): bool
+        {
+            $this->last_error = $message;
+            error_log('[HtmlDB] ' . $message . ' | SQL: ' . substr($this->redactSecrets($sql), 0, 300));
+            return false;
+        }
+
         private function redactSecrets(string $sql): string
         {
             // VALUES (... , '$P$Bhash', ...) - redact anything that looks
@@ -4713,17 +5260,12 @@ namespace {
                     'REPLACE' => $this->handleReplace($clean),
                     'CREATE', 'ALTER' => $this->handleDdl($clean),
                     'DROP', 'TRUNCATE' => $this->handleDropTruncate($clean),
-                    'SET', 'START', 'COMMIT', 'ROLLBACK', 'SAVEPOINT', 'RELEASE' => true,
+                    'SET' => true,
+                    'START', 'COMMIT', 'ROLLBACK', 'SAVEPOINT', 'RELEASE' =>
+                        $this->failQuery('HtmlDB: transactions are not supported', $clean),
                     'SHOW'   => $this->handleShow($clean),
                     'DESCRIBE', 'DESC' => $this->handleDescribe($clean),
-                    default => (function () use ($clean, $verb) {
-                        // Unknown verb: keep returning true for core
-                        // compatibility (WP sends exotic SET/SHOW variants),
-                        // but leave a breadcrumb for debugging plugin SQL.
-                        error_log('[HtmlDB] UNHANDLED VERB: ' . $verb . ' | SQL: '
-                            . substr($this->redactSecrets($clean), 0, 300));
-                        return true;
-                    })(),
+                    default => $this->failQuery('HtmlDB: unsupported SQL verb: ' . $verb, $clean),
                 };
             } catch (\Throwable $e) {
                 $this->last_error = $e->getMessage();
@@ -4737,6 +5279,10 @@ namespace {
 
         private function handleSelect(string $sql): int|false
         {
+            if (preg_match('/\bFROM\s+information_schema\.TABLES\b/i', $sql)) {
+                return $this->handleInformationSchema($sql);
+            }
+
             // SELECT @@SESSION.sql_mode
             if (preg_match('/SELECT\s+@@/i', $sql)) {
                 $this->last_result = [(object) ['@@SESSION.sql_mode' => '']];
@@ -4770,15 +5316,6 @@ namespace {
                 return 1;
             }
 
-            // YEAR() / MONTH() / DAY() in the SELECT list only (archive
-            // widgets: SELECT DISTINCT YEAR(col) AS y ... FROM ...). When the
-            // function appears solely in WHERE, the translator evaluates it
-            // via funcConditions instead.
-            $selectList = preg_match('/\bSELECT\b(.*?)\bFROM\b/is', $sql, $slm) ? $slm[1] : '';
-            if ($selectList !== '' && preg_match('/\b(YEAR|MONTH|DAY)\s*\(/i', $selectList)) {
-                return $this->handleDateFunctions($sql);
-            }
-
             // GROUP BY + COUNT(*) - handled natively by the translator now
             // (fan-out joins, HAVING, multi-aggregates).
 
@@ -4795,84 +5332,33 @@ namespace {
             return $this->num_rows;
         }
 
-        /**
-         * Handle SELECT with YEAR() / MONTH() / DAY() functions.
-         * e.g. SELECT DISTINCT YEAR(post_date) AS year, MONTH(post_date) AS month FROM wp_posts WHERE ...
-         */
-        private function handleDateFunctions(string $sql): int|false
+        private function handleInformationSchema(string $sql): int
         {
-            // Extract function calls: YEAR(col) AS alias, MONTH(col) AS alias
-            preg_match_all('/\b(YEAR|MONTH|DAY)\s*\(\s*([a-zA-Z0-9_.]+)\s*\)\s+AS\s+([a-zA-Z0-9_]+)/i', $sql, $fm, PREG_SET_ORDER);
-            if (empty($fm)) {
-                // Fallback: no aliased functions found, return empty
-                $this->last_result = [];
-                $this->num_rows = 0;
+            $this->last_result = [];
+            $this->num_rows = 0;
+            if (preg_match('/\bENGINE\s*=\s*[\'"]MyISAM[\'"]/i', $sql)) {
+                return 0;
+            }
+            if (preg_match('/\bTABLE_SCHEMA\s*=\s*[\'"]([^\'"]+)[\'"]/i', $sql, $schemaMatch)
+                && $schemaMatch[1] !== $this->dbname) {
                 return 0;
             }
 
-            // Strip date functions and DISTINCT, replace with SELECT * to get all rows.
-            // LIMIT is lifted off the inner query and re-applied after the
-            // DISTINCT collapse, matching MySQL semantics.
-            $stripped = preg_replace('/SELECT\s+(DISTINCT\s+)?.*?\s+FROM/is', 'SELECT * FROM', $sql);
-            $limit = null;
-            $offset = 0;
-            if (preg_match('/LIMIT\s+(\d+)\s*,\s*(\d+)/i', $stripped, $x)) {
-                $offset = (int)$x[1]; $limit = (int)$x[2];
-                $stripped = preg_replace('/\s*LIMIT\s+\d+\s*,\s*\d+\s*$/i', '', $stripped);
-            } elseif (preg_match('/LIMIT\s+(\d+)/i', $stripped, $x)) {
-                $limit = (int)$x[1];
-                $stripped = preg_replace('/\s*LIMIT\s+\d+\s*$/i', '', $stripped);
+            $allowedTables = null;
+            if (preg_match('/\bTABLE_NAME\s+IN\s*\((.+)\)/i', $sql, $tableMatch)) {
+                $allowedTables = \HtmlDatabase\Parser\parseInValues($tableMatch[1]);
             }
-            $rows = $this->translator->executeSelect($stripped);
-
-            // Build unique combinations
-            $seen = [];
-            $results = [];
-            $isDistinct = (bool) preg_match('/SELECT\s+DISTINCT\b/i', $sql);
-
-            foreach ($rows as $row) {
-                $rowArr = (array) $row;
-                $combo = [];
-
-                foreach ($fm as $f) {
-                    $func = strtoupper($f[1]);
-                    $srcCol = $f[2];
-                    // Strip table prefix
-                    if (str_contains($srcCol, '.')) {
-                        $srcCol = substr($srcCol, strpos($srcCol, '.') + 1);
-                    }
-                    $alias = $f[3];
-                    $dateVal = $rowArr[$srcCol] ?? '';
-
-                    // Parse date value
-                    $ts = strtotime($dateVal);
-                    if ($ts === false) {
-                        $combo[$alias] = '0';
-                        continue;
-                    }
-                    $combo[$alias] = match ($func) {
-                        'YEAR'  => date('Y', $ts),
-                        'MONTH' => (string)(int)date('m', $ts),
-                        'DAY'   => (string)(int)date('d', $ts),
-                        default => '0',
-                    };
+            foreach ($this->storage->listTables() as $table) {
+                if ($allowedTables !== null && !in_array($table, $allowedTables, true)) {
+                    continue;
                 }
-
-                $key = implode('-', $combo);
-                if ($isDistinct && isset($seen[$key])) continue;
-                $seen[$key] = true;
-                $results[] = (object) $combo;
+                $this->last_result[] = (object) [
+                    'TABLE_NAME' => $table,
+                    'TABLE_SCHEMA' => $this->dbname,
+                    'ENGINE' => 'HtmlDB',
+                ];
             }
-
-            // ORDER BY - inherit from parsed SQL (typically ORDER BY post_date DESC)
-            // Results are already grouped, just preserve the order they appeared.
-
-            if ($limit !== null || $offset > 0) {
-                $results = array_slice($results, $offset, $limit ?? count($results));
-            }
-
-            $this->last_result = $results;
-            $this->num_rows    = count($results);
+            $this->num_rows = count($this->last_result);
             return $this->num_rows;
         }
 
@@ -5034,9 +5520,13 @@ namespace {
         {
             $schema = $this->storage->readSchema($table);
             if ($schema !== null) {
-                return isset($schema['auto']) && $schema['auto'] !== null
-                    ? (string) $schema['auto']
-                    : (isset($schema['pk']) && $schema['pk'] !== null ? (string) $schema['pk'] : null);
+                if (isset($schema['auto']) && $schema['auto'] !== null) {
+                    return (string) $schema['auto'];
+                }
+                if (!empty($schema['pk_cols']) && count($schema['pk_cols']) > 1) {
+                    return null;
+                }
+                return isset($schema['pk']) && $schema['pk'] !== null ? (string) $schema['pk'] : null;
             }
             foreach (self::AUTO_PK_MAP as $suffix => $pkCol) {
                 if ($table === $suffix || str_ends_with($table, '_' . $suffix)) return $pkCol;
@@ -5044,7 +5534,71 @@ namespace {
             return null;
         }
 
-        private function handleInsert(string $sql): int|false
+        private function primaryKeyFor(string $table): array
+        {
+            $schema = $this->storage->readSchema($table);
+            if ($schema !== null) {
+                if (!empty($schema['pk_cols']) && is_array($schema['pk_cols'])) {
+                    return array_values(array_map('strval', $schema['pk_cols']));
+                }
+                return !empty($schema['pk']) ? [(string) $schema['pk']] : [];
+            }
+            $pkColumn = $this->resolveAutoPkColumn($table);
+            return $pkColumn === null ? [] : [$pkColumn];
+        }
+
+        private function insertUniqueSets(string $table): array
+        {
+            $sets = $this->uniqueKeysFor($table);
+            $primaryKey = $this->primaryKeyFor($table);
+            if ($primaryKey !== []) {
+                $sets[] = $primaryKey;
+            }
+            $unique = [];
+            $seen = [];
+            foreach ($sets as $set) {
+                $key = implode("\x1F", $set);
+                if ($set !== [] && !isset($seen[$key])) {
+                    $seen[$key] = true;
+                    $unique[] = $set;
+                }
+            }
+            return $unique;
+        }
+
+        private function uniqueConditions(array $row, array $columns, array $set): ?array
+        {
+            $conditions = [];
+            foreach ($set as $column) {
+                $index = array_search($column, $columns, true);
+                if ($index === false) {
+                    return null;
+                }
+                $conditions[$column] = (string) ($row[$index] ?? '');
+            }
+            return $conditions;
+        }
+
+        private function supportedOnDuplicateExpression(string $column, string $expression, array $columns): bool
+        {
+            $expression = str_replace('`', '', $expression);
+            if (preg_match('/^VALUES\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\)$/i', $expression, $m)) {
+                return in_array($m[1], $columns, true);
+            }
+            if (preg_match('/^([a-zA-Z_][a-zA-Z0-9_]*)\s*([+\-])\s*(-?\d+(?:\.\d+)?)$/', $expression, $m)) {
+                return $m[1] === $column;
+            }
+            if (preg_match('/^([\'"])(.*)\1$/s', $expression)
+                || is_numeric($expression)
+                || strcasecmp($expression, 'NULL') === 0) {
+                return true;
+            }
+            return (bool) preg_match('/^(?:NOW|CURRENT_TIMESTAMP)(?:\(\))?$/i', $expression)
+                || (bool) preg_match('/^(?:CURRENT_DATE|CURDATE)$/i', $expression)
+                || (bool) preg_match('/^UNIX_TIMESTAMP\(\s*\)$/i', $expression);
+        }
+
+        private function handleInsert(string $sql, bool $replace = false): int|false
         {
             $parsed = $this->insertTokenizer->tokenize($sql);
             if ($parsed === null) {
@@ -5057,6 +5611,14 @@ namespace {
             $rows    = $parsed['rows'];
             $onDup   = $parsed['onDuplicate'] ?? null;
             $ignore  = (bool) ($parsed['ignore'] ?? false);
+
+            if ($columns === []) {
+                $columns = $this->storage->listColumns($table);
+                if ($columns === []) {
+                    $this->last_error = "HtmlDB: cannot infer columns for table {$table}";
+                    return false;
+                }
+            }
 
             // Column/value count mismatch is a malformed statement: fail
             // loud instead of a fatal array_combine() (audit hardening).
@@ -5083,46 +5645,51 @@ namespace {
                 }
             }
 
-            // INSERT IGNORE: drop rows that collide with an existing unique
-            // key (PRIMARY KEY, schema-declared UNIQUE, or core-mirrored).
-            // MySQL skips them with no error and returns 0 affected rows,
-            // which is exactly what WP_Upgrader::create_lock() and the
-            // taxonomy/comment locks test to detect that another process
-            // already holds the option lock. Runs before auto-increment so
-            // skipped rows never burn sequence values.
-            if ($ignore) {
-                $uniqueSets = $this->uniqueKeysFor($table);
-                $pkForCheck = $this->resolveAutoPkColumn($table);
-                if ($pkForCheck !== null) {
-                    $uniqueSets[] = [$pkForCheck];
-                }
-                if ($uniqueSets !== []) {
-                    $kept = [];
-                    foreach ($rows as $row) {
-                        $conflict = false;
-                        foreach ($uniqueSets as $set) {
-                            $conds = [];
-                            $complete = true;
-                            foreach ($set as $uc) {
-                                $idx = array_search($uc, $columns, true);
-                                if ($idx === false) { $complete = false; break; }
-                                $conds[$uc] = (string) ($row[$idx] ?? '');
-                            }
-                            if (!$complete) continue;
-                            if ($this->storage->findMatchingRows($table, $conds) !== []) {
-                                $conflict = true;
-                                break;
-                            }
-                        }
-                        if (!$conflict) $kept[] = $row;
-                    }
-                    $rows = $kept;
-                    if ($rows === []) {
-                        $this->rows_affected = 0;
-                        $this->insert_id = 0;
-                        return 0;
+            if ($onDup !== null) {
+                foreach ($onDup as $column => $expression) {
+                    if (!$this->supportedOnDuplicateExpression((string) $column, (string) $expression, $columns)) {
+                        $this->last_error = "HtmlDB: unsupported ON DUPLICATE KEY UPDATE expression for table {$table}";
+                        error_log('[HtmlDB] ' . $this->last_error);
+                        return false;
                     }
                 }
+            }
+
+            $uniqueSets = $this->insertUniqueSets($table);
+            $seenKeys = [];
+            $keptRows = [];
+            foreach ($rows as $row) {
+                $conflict = false;
+                foreach ($uniqueSets as $setIndex => $set) {
+                    $conditions = $this->uniqueConditions($row, $columns, $set);
+                    if ($conditions === null) {
+                        continue;
+                    }
+                    $key = serialize($conditions);
+                    if (isset($seenKeys[$setIndex][$key])) {
+                        $conflict = true;
+                        break;
+                    }
+                    if (!$replace && $this->storage->findMatchingRows($table, $conditions) !== []) {
+                        $conflict = true;
+                        break;
+                    }
+                    $seenKeys[$setIndex][$key] = true;
+                }
+                if ($conflict && !$ignore && !$replace && $onDup === null) {
+                    $this->last_error = "HtmlDB: duplicate entry for table {$table}";
+                    error_log('[HtmlDB] ' . $this->last_error);
+                    return false;
+                }
+                if (!$conflict || $replace || $onDup !== null) {
+                    $keptRows[] = $row;
+                }
+            }
+            $rows = $keptRows;
+            if ($ignore && $rows === []) {
+                $this->rows_affected = 0;
+                $this->insert_id = 0;
+                return 0;
             }
 
             // Auto-increment PK
@@ -5151,7 +5718,11 @@ namespace {
                     foreach ($rows as $rIdx => &$row) {
                         $pv = trim((string) ($row[$pkIdx] ?? ''));
                         if ($pv === '' || $pv === '0' || strcasecmp($pv, 'NULL') === 0) {
-                            $row[$pkIdx] = (string) $this->storage->nextAutoIncrement($table);
+                            $newId = $this->storage->nextAutoIncrement($table);
+                            if ($firstGeneratedId === 0) {
+                                $firstGeneratedId = $newId;
+                            }
+                            $row[$pkIdx] = (string) $newId;
                         }
                     }
                     unset($row);
@@ -5161,7 +5732,6 @@ namespace {
                             $maxPk = (int) $r[$pkIdx];
                         }
                     }
-                    $firstGeneratedId = $maxPk;
                     // Keep the sequence ahead of explicit IDs so future
                     // auto-increments never collide.
                     if ($maxPk > 0) {
@@ -5174,17 +5744,21 @@ namespace {
             // row (explicit PK, or any unique key set when the PK is
             // generated) are updated with the duplicate clause instead of
             // being inserted.
-            if ($onDup !== null && $pkCol !== null) {
-                $pkIdx = array_search($pkCol, $columns, true);
-                $uniqueSets = $pkExplicit ? [] : $this->uniqueKeysFor($table);
+            $affected = 0;
+            if ($onDup !== null) {
+                $pkIdx = $pkCol !== null ? array_search($pkCol, $columns, true) : false;
+                $uniqueSets = $this->insertUniqueSets($table);
                 $insertRows = [];
                 $affected = 0;
                 foreach ($rows as $row) {
-                    $pk = (string) ($row[$pkIdx] ?? '');
+                    $pk = $pkIdx !== false ? (string) ($row[$pkIdx] ?? '') : '';
                     $existing = null;
-                    $existingPk = $pk;
-                    if ($pkExplicit && $pk !== '') {
+                    $existingPk = '';
+                    if ($pkExplicit && $pkIdx !== false && $pk !== '') {
                         $existing = $this->storage->findRowByPk($table, $pk);
+                        if ($existing !== null) {
+                            $existingPk = $this->storage->rowKey($table, $existing);
+                        }
                     }
                     if ($existing === null && $uniqueSets !== []) {
                         // Unique-key collision: find the row the keys point at.
@@ -5208,18 +5782,35 @@ namespace {
                     if ($existing !== null && $existingPk !== '') {
                         $setValues = [];
                         foreach ($onDup as $col => $expr) {
-                            if (preg_match('/^VALUES\(\s*([a-zA-Z0-9_]+)\s*\)$/i', $expr, $vm)) {
+                            $expr = str_replace('`', '', (string) $expr);
+                            if (preg_match('/^VALUES\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\)$/i', $expr, $vm)) {
                                 $srcIdx = array_search($vm[1], $columns, true);
                                 $setValues[$col] = $srcIdx !== false ? (string) ($row[$srcIdx] ?? '') : '';
-                            } elseif (preg_match('/^([a-zA-Z0-9_]+)\s*\+\s*(\d+(?:\.\d+)?)$/', $expr, $dm)
+                            } elseif (preg_match('/^([a-zA-Z_][a-zA-Z0-9_]*)\s*([+\-])\s*(-?\d+(?:\.\d+)?)$/', $expr, $dm)
                                 && $dm[1] === $col) {
-                                $setValues[$col] = ['__delta__' => (float) $dm[2]];
-                            } elseif (strcasecmp($expr, 'VALUES') !== 0) {
-                                $setValues[$col] = trim($expr, "'\"");
+                                $setValues[$col] = ['__delta__' => (float) $dm[3] * ($dm[2] === '-' ? -1 : 1)];
+                            } elseif (preg_match('/^([\'"])(.*)\1$/s', $expr, $qm)) {
+                                $quote = $qm[1];
+                                $setValues[$col] = stripslashes(str_replace($quote . $quote, $quote, $qm[2]));
+                            } elseif (strcasecmp($expr, 'NULL') === 0) {
+                                $setValues[$col] = null;
+                            } elseif (is_numeric($expr)) {
+                                $setValues[$col] = $expr;
+                            } elseif (preg_match('/^UNIX_TIMESTAMP\(\s*\)$/i', $expr)) {
+                                $setValues[$col] = (string) time();
+                            } elseif (preg_match('/^(?:NOW|CURRENT_TIMESTAMP)(?:\(\))?$/i', $expr)
+                                || preg_match('/^(?:CURRENT_DATE|CURDATE)$/i', $expr)) {
+                                $setValues[$col] = gmdate('Y-m-d H:i:s');
+                            } else {
+                                throw new \RuntimeException('HtmlDB: unsupported ON DUPLICATE KEY UPDATE expression');
                             }
                         }
                         $tx = $this->storage->nextTxId();
-                        $affected += $this->storage->updateRowsByPk($table, $existingPk, $setValues, $tx);
+                        $updated = $this->storage->updateRowByKey($table, $existingPk, $setValues, $tx);
+                        if ($updated > 0) {
+                            $after = $this->storage->findRowByKey($table, $existingPk);
+                            $affected += ($after === null || $after != $existing) ? 2 : 0;
+                        }
                     } else {
                         $insertRows[] = $row;
                     }
@@ -5237,10 +5828,11 @@ namespace {
 
             if (count($rows) === 1) {
                 $payload = array_combine($columns, $rows[0]);
-                $this->rows_affected = $this->storage->insert($table, $payload, $txId);
+                $inserted = $this->storage->insert($table, $payload, $txId);
             } else {
-                $this->rows_affected = $this->storage->insertBatch($table, $columns, $rows, $txId);
+                $inserted = $this->storage->insertBatch($table, $columns, $rows, $txId);
             }
+            $this->rows_affected = $affected + $inserted;
 
             $this->insert_id = $firstGeneratedId;
             return $this->rows_affected;
@@ -5250,26 +5842,26 @@ namespace {
 
         private function handleReplace(string $sql): int|false
         {
-            // REPLACE = delete conflicting row, then insert. Convert the
-            // statement and pre-delete the PKs it carries.
             $converted = preg_replace('/^REPLACE\s+/i', 'INSERT ', $sql);
             $parsed = $this->insertTokenizer->tokenize((string) $converted);
-            if ($parsed !== null) {
-                $pkCol = $this->resolveAutoPkColumn($parsed['table']);
-                if ($pkCol !== null) {
-                    $pkIdx = array_search($pkCol, $parsed['columns'], true);
-                    if ($pkIdx !== false) {
-                        $tx = $this->storage->nextTxId();
-                        foreach ($parsed['rows'] as $row) {
-                            $pk = (string) ($row[$pkIdx] ?? '');
-                            if ($pk !== '') {
-                                $this->storage->deleteRowsByPk($parsed['table'], $pk, $tx);
-                            }
-                        }
+            if ($parsed === null) {
+                return $this->handleInsert((string) $converted, true);
+            }
+
+            $table = $parsed['table'];
+            $columns = $parsed['columns'];
+            $uniqueSets = $this->insertUniqueSets($table);
+            $tx = $this->storage->nextTxId();
+            foreach ($parsed['rows'] as $row) {
+                foreach ($uniqueSets as $set) {
+                    $conditions = $this->uniqueConditions($row, $columns, $set);
+                    if ($conditions === null) {
+                        continue;
                     }
+                    $this->storage->deleteRows($table, $conditions, $tx);
                 }
             }
-            return $this->handleInsert((string) $converted);
+            return $this->handleInsert((string) $converted, true);
         }
 
         // -- UPDATE -----------------------------------------------------------
@@ -5296,8 +5888,63 @@ namespace {
 
         // -- DELETE -----------------------------------------------------------
 
+        private function handleMultiTableDelete(string $sql): int
+        {
+            if (!preg_match('/^DELETE\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*,\s*([a-zA-Z_][a-zA-Z0-9_]*)\s+FROM\s+([a-zA-Z0-9_]+)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*,\s*\3\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+WHERE\s+(.+)$/is', $sql, $m)) {
+                throw new \RuntimeException('HtmlDB: unsupported multi-table DELETE statement');
+            }
+            if ($m[1] !== $m[4] || $m[2] !== $m[5]) {
+                throw new \RuntimeException('HtmlDB: unsupported multi-table DELETE aliases');
+            }
+            $table = $m[3];
+            $where = $m[6];
+            $pattern = '/^a\.option_name\s+LIKE\s+\'(?P<like>(?:\\\\.|[^\'])*)\'\s+AND\s+'
+                . 'a\.option_name\s+NOT\s+LIKE\s+\'(?P<not>(?:\\\\.|[^\'])*)\'\s+AND\s+'
+                . 'b\.option_name\s*=\s*CONCAT\(\s*\'(?P<prefix>(?:\\\\.|[^\'])*)\'\s*,\s*'
+                . 'SUBSTRING\(\s*a\.option_name\s*,\s*(?P<start>\d+)\s*\)\s*\)\s+AND\s+'
+                . 'b\.option_value\s*<\s*(?P<time>\d+)$/is';
+            if (!preg_match($pattern, $where, $conditions)) {
+                throw new \RuntimeException('HtmlDB: unsupported multi-table DELETE conditions');
+            }
+
+            $like = $conditions['like'];
+            $notLike = $conditions['not'];
+            $timeoutPrefix = stripslashes($conditions['prefix']);
+            $start = (int) $conditions['start'];
+            $timestamp = (int) $conditions['time'];
+            $rows = $this->storage->readRows($table);
+            $timeoutNames = [];
+            foreach ($rows as $row) {
+                $data = $row['data'];
+                $name = (string) ($data['option_name'] ?? '');
+                if (!preg_match('/^' . likeToRegex($like) . '$/isu', $name)
+                    || preg_match('/^' . likeToRegex($notLike) . '$/isu', $name)) {
+                    continue;
+                }
+                $timeoutNames[] = $timeoutPrefix . substr($name, max(0, $start - 1));
+            }
+
+            $affected = 0;
+            $tx = $this->storage->nextTxId();
+            foreach (array_unique($timeoutNames) as $timeoutName) {
+                foreach ($rows as $row) {
+                    $data = $row['data'];
+                    if (($data['option_name'] ?? '') === $timeoutName
+                        && (float) ($data['option_value'] ?? 0) < $timestamp) {
+                        $affected += $this->storage->deleteRows($table, ['option_name' => $timeoutName], $tx);
+                        break;
+                    }
+                }
+            }
+            return $affected;
+        }
+
         private function handleDelete(string $sql): int|false
         {
+            if (preg_match('/^DELETE\s+[a-zA-Z_][a-zA-Z0-9_]*\s*,/i', $sql)) {
+                $this->rows_affected = $this->handleMultiTableDelete($sql);
+                return $this->rows_affected;
+            }
             $parsed = $this->mutationParser->parseDelete($sql);
             if ($parsed === null) {
                 throw new \RuntimeException(
@@ -5432,7 +6079,7 @@ namespace {
          */
         private function parseCreateTableBody(string $body): array
         {
-            $schema = ['pk' => null, 'auto' => null, 'columns' => [], 'defaults' => [], 'unique' => []];
+            $schema = ['pk' => null, 'auto' => null, 'pk_cols' => [], 'columns' => [], 'defaults' => [], 'unique' => []];
 
             foreach ($this->splitTopLevel($body) as $def) {
                 $def = trim($def);
@@ -5440,8 +6087,9 @@ namespace {
                 $def = preg_replace('/^\`|\`$/', '', trim($def));
 
                 if (preg_match('/^PRIMARY\s+KEY\s*\(([^)]*)\)/i', $def, $pm)) {
-                    $cols = array_map(fn($c) => trim($c, " \t`"), explode(',', $pm[1]));
-                    $schema['pk'] = $cols[0] ?? null; // composite: first column drives rowKey
+                    $cols = array_values(array_filter(array_map(fn($c) => trim($c, " \t`"), explode(',', $pm[1])), fn($c) => $c !== ''));
+                    $schema['pk_cols'] = $cols;
+                    $schema['pk'] = count($cols) === 1 ? ($cols[0] ?? null) : null;
                     continue;
                 }
                 // UNIQUE KEY name (cols) / UNIQUE (cols): drives INSERT
@@ -5711,7 +6359,7 @@ namespace {
 
         private function applySiteurlSafeguard(string $table, array $columns, array $rows): array
         {
-            if (!str_ends_with($table, 'options')) return $rows;
+            if ($table !== 'options' && !str_ends_with($table, '_options')) return $rows;
             $nameIdx  = array_search('option_name',  $columns, true);
             $valueIdx = array_search('option_value', $columns, true);
             if ($nameIdx === false || $valueIdx === false) return $rows;
@@ -5729,7 +6377,7 @@ namespace {
 
         private function applySiteurlSafeguardToSet(string $table, array $set): array
         {
-            if (!str_ends_with($table, 'options')) return $set;
+            if ($table !== 'options' && !str_ends_with($table, '_options')) return $set;
             if (isset($set['option_value'])
                 && trim($set['option_value']) === ''
                 && isset($set['option_name'])
@@ -5742,8 +6390,17 @@ namespace {
 
         private function inferSiteUrl(): string
         {
+            if (defined('WP_HOME')) {
+                return (string) WP_HOME;
+            }
+            if (defined('WP_SITEURL')) {
+                return (string) WP_SITEURL;
+            }
             $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
-            $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
+            $host = (string) ($_SERVER['HTTP_HOST'] ?? 'localhost');
+            if (!preg_match('/^[a-zA-Z0-9.-]+(?::\d+)?$/', $host)) {
+                $host = 'localhost';
+            }
             return $scheme . '://' . $host;
         }
     }

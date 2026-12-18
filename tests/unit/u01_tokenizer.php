@@ -42,7 +42,7 @@ check('doubled quote: value', $p !== null && $p['rows'][0][0] === "it's", var_ex
 
 // -- 7. NULL / NOW() / UNIX_TIMESTAMP() --------------------------------------------------
 $p = $tk->tokenize("INSERT INTO t (a,b,c,d) VALUES (NULL, NOW(), UNIX_TIMESTAMP(), 'x')");
-check('NULL becomes empty string', $p['rows'][0][0] === '');
+check('NULL remains null', $p['rows'][0][0] === null);
 check('NOW() evaluated', preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $p['rows'][0][1]) === 1, $p['rows'][0][1]);
 check('UNIX_TIMESTAMP() evaluated', ctype_digit($p['rows'][0][2]), $p['rows'][0][2]);
 check('plain value kept', $p['rows'][0][3] === 'x');

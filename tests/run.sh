@@ -15,7 +15,7 @@ ADMIN_PASS=${ADMIN_PASS:-benchpass123}
 
 if [ ! -f wp-cli.phar ]; then
     echo "==> downloading wp-cli"
-    curl -sSLo wp-cli.phar https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
+    curl -fsSLo wp-cli.phar https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
 fi
 
 echo "==> starting containers"
@@ -23,17 +23,25 @@ docker compose up -d
 
 # Wait for WordPress to answer.
 echo "==> waiting for $WP_URL"
+READY=0
 for _ in $(seq 1 60); do
-    if curl -fsS -o /dev/null "$WP_URL/wp-login.php"; then break; fi
+    if curl -fsS -o /dev/null "$WP_URL/wp-login.php"; then
+        READY=1
+        break
+    fi
     sleep 1
 done
+if [ "$READY" -ne 1 ]; then
+    echo "WordPress did not become ready at $WP_URL" >&2
+    exit 1
+fi
 
 # wp-cli runs as www-data, the same user Apache runs as. Running it as root
 # would create engine files (chunks, WAL, .seq) owned by root, and the web
 # server could no longer write them - core updates and option writes then
 # fail with EACCES. Same-user CLI keeps the whole storage consistent.
 wp() {
-    docker compose exec -T -u www-data wp php /var/www/html/wp-content/htmldb-tests/wp-cli.phar \
+    docker compose exec -T -u www-data -e WP_CLI_CACHE_DIR=/tmp/wp-cli-cache wp php /var/www/html/wp-content/htmldb-tests/wp-cli.phar \
         "$@" --path=/var/www/html
 }
 
@@ -44,17 +52,37 @@ if ! wp core is-installed >/dev/null 2>&1; then
     wp core install --url="$WP_URL" --title="HtmlDB Bench" \
         --admin_user=admin --admin_password="$ADMIN_PASS" \
         --admin_email=admin@example.com --skip-email
-    wp plugin install advanced-custom-fields elementor --activate 2>/dev/null || true
 fi
+for plugin in advanced-custom-fields elementor; do
+    if ! wp plugin is-installed "$plugin" >/dev/null 2>&1; then
+        attempt=1
+        until wp plugin install "$plugin" --user=admin; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -gt 3 ]; then
+                echo "Failed to install $plugin after 3 attempts" >&2
+                exit 1
+            fi
+            echo "Retrying $plugin installation (attempt $attempt)"
+            sleep 2
+        done
+    fi
+    if ! wp plugin is-active "$plugin" >/dev/null 2>&1; then
+        wp plugin activate "$plugin" --user=admin
+    fi
+done
 
 PATTERN=${1:-t0}
 STATUS=0
 for suite in t01_basic t02_content t03_plugins t04_ddl t05_edge; do
     if [[ "$suite" != *"$PATTERN"* ]]; then continue; fi
     echo "==> $suite"
-    OUT=$(wp eval-file "/var/www/html/wp-content/htmldb-tests/$suite.php" 2>&1) || true
-    echo "$OUT" | grep -E '^(FAIL|===? )' || true
-    if echo "$OUT" | grep -q '^FAIL' || ! echo "$OUT" | grep -q ' 0 failed'; then
+    if OUT=$(wp eval-file "/var/www/html/wp-content/htmldb-tests/$suite.php" 2>&1); then
+        SUITE_STATUS=0
+    else
+        SUITE_STATUS=$?
+    fi
+    printf '%s\n' "$OUT"
+    if [ "$SUITE_STATUS" -ne 0 ] || ! grep -q ' 0 failed' <<<"$OUT"; then
         STATUS=1
     fi
 done

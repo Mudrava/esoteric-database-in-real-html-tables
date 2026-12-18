@@ -114,17 +114,17 @@ All pages share a retro terminal stylesheet (`_style.css`): green text on a blac
 
 Supported SQL surface (the subset WordPress core and popular plugins emit):
 
-- `SELECT` with `WHERE` (`=`, `!=`, `<`, `>`, `LIKE`, `IN`, `NOT IN`, `BETWEEN`, `IS NULL`), `OR` groups, `ORDER BY` (multi-column), `LIMIT`/`OFFSET`, `DISTINCT`, `GROUP BY`, `HAVING`
+- `SELECT` with `WHERE` (`=`, `!=`, `<`, `>`, `LIKE`, `IN`, `NOT IN`, `BETWEEN`, `IS NULL`, `IS NOT NULL`, `REGEXP`), `OR` groups, `ORDER BY` (multi-column and LIKE expressions), `LIMIT`/`OFFSET`, `DISTINCT`, `GROUP BY`, `HAVING`, aliases and literal projections
 - Aggregates: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` (with aliases), `DATE_FORMAT`-style date functions (`YEAR()`, `MONTH()`, `DAY()`, `HOUR()`, `MINUTE()`, `SECOND()`, `WEEK()`, `QUARTER()`) in both `SELECT` and `WHERE`
 - `CASE WHEN` in `UPDATE`/`SELECT`
 - `JOIN` (INNER/LEFT, comma joins, multi-table) with join-condition routing
-- `INSERT` … `ON DUPLICATE KEY UPDATE` (upsert), multi-row `INSERT`
+- `INSERT` … `ON DUPLICATE KEY UPDATE` (upsert), multi-row `INSERT`, optional column list, composite and unique keys
 - `INSERT IGNORE` with real unique-key enforcement: `UNIQUE KEY` definitions
   from `CREATE TABLE`/`ALTER TABLE` are parsed into `_schema.json`, and
   colliding rows are skipped with 0 affected rows (core option locks -
   `WP_Upgrader::create_lock()` and friends - depend on this)
 - `REPLACE INTO`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `SHOW TABLES`, `DESCRIBE`
-- `SET`/`START TRANSACTION`/`COMMIT`/`ROLLBACK` are accepted as no-ops (single-statement atomicity only)
+- `SET` session statements are accepted. Transaction control statements fail loud because multi-statement rollback is not implemented
 
 ## Security
 
@@ -132,7 +132,7 @@ Supported SQL surface (the subset WordPress core and popular plugins emit):
 - **Secret columns are encrypted at rest.** `user_pass` is stored as `enc:v1:base64(iv|tag|ciphertext)` (AES-256-GCM) inside the HTML files and transparently decrypted on read, so even in browse mode no password hash is ever exposed. The key comes from `HTMLDB_SECRET_KEY` or an auto-generated `.secret` file (chmod 0600, web-denied). **Back the key up separately from the data**: losing it makes every stored `user_pass` undecryptable, and changing `HTMLDB_SECRET_KEY` on an existing install has the same effect. Key read/write failures and decryption errors are reported to the PHP error log.
 - All values are HTML-escaped on write and decoded on read; SQL string literals are parsed with `prepare()`-safe placeholder handling. Keyword-boundary searches run on a literal-masked copy of the statement, so values containing words like `LIMIT` or `UNION` cannot truncate or reroute a query.
 - Failed parses of DML are logged with secret-looking values (password hashes, `enc:` blobs) redacted.
-- Apache-only protection: on nginx, deny the storage directory via a `location` block. Data files inherit the process umask; on shared hosts prefer a umask of 0077 or equivalent hardening.
+- Apache-only protection: on nginx, deny the storage directory via a `location` block. Browse mode also denies metadata, dotfiles, locks, temporary files and processing WAL files. Data files inherit the process umask; on shared hosts prefer a umask of 0077 or equivalent hardening.
 - **Fail-loud mutations.** An `UPDATE`/`DELETE` whose `WHERE` the engine cannot represent is rejected with `false` + an error, never applied to a guessed subset of rows.
 
 ---
@@ -166,7 +166,7 @@ Two layers:
 as a library against a minimal `wpdb` stub and an isolated temp storage:
 
 ```bash
-php tests/unit/run.php        # all suites (~200 checks, seconds)
+php tests/unit/run.php        # all suites (294 checks, seconds)
 php tests/unit/run.php u02    # suites matching "u02"
 ```
 
@@ -177,6 +177,12 @@ php tests/unit/run.php u02    # suites matching "u02"
 | `u03_storage` | WAL/chunks/compaction, tombstones, sequences, encryption, column migration |
 | `u04_wpdb` | end-to-end SQL surface through `query()`, incl. fail-loud negatives |
 | `u05_regressions` | one named check per fixed audit finding |
+| `u06_audit` | parser, duplicate, unique, composite key, PK update and upsert regressions |
+| `u07_concurrency` | real forked writers, sequences, WAL and compaction metadata |
+| `u08_html` | sparse chunks, persisted chunk size and HTML navigation |
+| `u09_parser_edge` | quotes, Unicode, aliases, REGEXP, transient deletion, NULL and security edges |
+| `u09_date` | date projections, DISTINCT, aliases, ORDER BY and LIMIT |
+| `u09_recovery` | processing-only WAL crash recovery and metadata cleanup |
 
 **Integration bench** - a real WordPress (plus ACF and Elementor) in
 Docker runs the full suite against the engine:
@@ -192,7 +198,7 @@ Docker runs the full suite against the engine:
 | `t02_content` | posts, taxonomies, menus, templates, UTF-8/emoji round-trip |
 | `t03_plugins` | ACF fields, Elementor data, REST API |
 | `t04_ddl` | CREATE/ALTER/DROP, DESCRIBE, SHOW TABLES, schema persistence, UNIQUE keys |
-| `t05_edge` | regression guards for audited bugs: LIKE/OR mutations, keyword literals, SHOW TABLES LIKE, TRUNCATE semantics, CHANGE/DROP COLUMN data migration |
+| `t05_edge` | regression guards for audited bugs: LIKE/OR mutations, keyword literals, SHOW TABLES LIKE, TRUNCATE semantics, CHANGE/DROP COLUMN data migration, upsert and unique conflicts |
 
 `bench_perf.php` / `bench_scale.php` measure insert throughput, PK-read
 latency and scan cost. The bench mounts `db.php` live, so engine edits

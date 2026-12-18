@@ -171,11 +171,10 @@ $wpdb->query("UPDATE ut_w SET name = 'set WHERE clause docs' WHERE name = 'where
 check_eq('COR-13: literal with WHERE in SET', 'set WHERE clause docs',
     $wpdb->get_var("SELECT name FROM ut_w WHERE name = 'set WHERE clause docs'"));
 
-// IS NULL emulation in mutations: a column stored as empty string matches
-$wpdb->query("INSERT INTO ut_w (name) VALUES ('nulltest')");
-$wpdb->query("UPDATE ut_w SET score = '' WHERE name = 'nulltest'");
+// IS NULL in mutations: an actual SQL NULL matches, empty string does not
+$wpdb->query("INSERT INTO ut_w (name, score) VALUES ('nulltest', NULL)");
 $wpdb->query("UPDATE ut_w SET score = 77 WHERE name = 'nulltest' AND score IS NULL");
-check_eq('mutation IS NULL hits empty col', '77',
+check_eq('mutation IS NULL hits actual null', '77',
     $wpdb->get_var("SELECT score FROM ut_w WHERE name = 'nulltest'"));
 
 // -- DDL: CHANGE / DROP COLUMN migrate data (COR-07) -------------------------------------------------------
@@ -224,10 +223,11 @@ check('malformed DELETE returns false', $r === false);
 $r = $wpdb->query('INSERT INTO ut_w VALUES (nope');
 check('malformed INSERT returns false', $r === false);
 
-// -- unknown verb stays compatible ----------------------------------------------------------------------------------
-check('unknown verb accepted (SET-like)', $wpdb->query('SET autocommit = 1') === true);
-check('transaction no-ops accepted', $wpdb->query('START TRANSACTION') === true
-    && $wpdb->query('COMMIT') === true);
+// -- unsupported verbs and transactions fail loud -------------------------------------------------------------------
+check('SET session statement remains compatible', $wpdb->query('SET autocommit = 1') === true);
+check('unknown verb fails loud', $wpdb->query('WITH x AS (SELECT 1) SELECT * FROM x') === false);
+check('transaction start fails loud', $wpdb->query('START TRANSACTION') === false);
+check('transaction commit fails loud', $wpdb->query('COMMIT') === false);
 
 // cleanup ---------------------------------------------------------------------------
 $wpdb->query('DROP TABLE IF EXISTS ut_w');
